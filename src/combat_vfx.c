@@ -759,6 +759,205 @@ static void update_enemies(GameState *state, float dt) {
     state->active_enemy_count = active_count;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Player Combat, Attacks, Inferno Ultimate & Auto Demo AI                    */
+/* -------------------------------------------------------------------------- */
+
+static void start_melee_attack(GameState *state, int combo_step) {
+    PlayerState *p = &state->player;
+    p->combo_step = combo_step;
+    g_ctx.swing_hit_applied = false;
+    g_ctx.attack_queued = false;
+
+    float fx = sinf(p->yaw);
+    float fz = cosf(p->yaw);
+
+    if (combo_step == 1) {
+        p->action = PLAYER_ATTACK_1;
+        p->action_timer = 0.34f;
+        p->velocity.x = fx * 9.5f;
+        p->velocity.z = fz * 9.5f;
+        spawn_slash_arc(p->position, p->yaw, -1.55f, 1.45f, 1.8f, 5.4f,
+                        1.45f, 0.14f, -0.18f, 0.28f, 1.0f, 0.78f, 0.16f);
+        spawn_slash_arc(p->position, p->yaw, -1.45f, 1.35f, 3.6f, 5.8f,
+                        1.48f, 0.14f, -0.18f, 0.22f, 1.0f, 0.96f, 0.75f);
+        ui_audio_play_sfx(SFX_SLASH);
+    } else if (combo_step == 2) {
+        p->action = PLAYER_ATTACK_2;
+        p->action_timer = 0.36f;
+        p->velocity.x = fx * 11.0f;
+        p->velocity.z = fz * 11.0f;
+        spawn_slash_arc(p->position, p->yaw, 1.65f, -1.65f, 1.9f, 6.0f,
+                        1.55f, -0.16f, 0.22f, 0.30f, 1.0f, 0.72f, 0.12f);
+        spawn_slash_arc(p->position, p->yaw, 1.50f, -1.50f, 4.0f, 6.4f,
+                        1.58f, -0.16f, 0.22f, 0.24f, 1.0f, 0.95f, 0.70f);
+        ui_audio_play_sfx(SFX_SLASH);
+    } else {
+        p->action = PLAYER_ATTACK_3;
+        p->action_timer = 0.48f;
+        p->velocity.x = fx * 13.5f;
+        p->velocity.z = fz * 13.5f;
+        /* Full 360-degree Sky Piercer whirlwind cleave */
+        spawn_slash_arc(p->position, p->yaw, -COMBAT_PI, COMBAT_PI, 2.0f, 7.2f,
+                        1.35f, 0.06f, 0.06f, 0.38f, 1.0f, 0.65f, 0.10f);
+        spawn_slash_arc(p->position, p->yaw, -COMBAT_PI, COMBAT_PI, 4.6f, 7.8f,
+                        1.40f, -0.06f, 0.04f, 0.32f, 1.0f, 0.94f, 0.65f);
+        spawn_shockwave(p->position, 1.2f, 7.6f, 1.25f, 0.36f, 1.0f, 0.75f, 0.18f);
+        emit_ground_dust(p->position, 14, 1.8f);
+        ui_audio_play_sfx(SFX_SLASH);
+    }
+}
+
+static void start_inferno_ultimate(GameState *state) {
+    PlayerState *p = &state->player;
+    p->action = PLAYER_ULTIMATE_INFERNO;
+    p->action_timer = 1.35f;
+    p->combo_step = 0;
+    p->ult_charge = 0.0f;
+    p->velocity.x = 0.0f;
+    p->velocity.z = 0.0f;
+
+    g_ctx.ult_detonated = false;
+    g_ctx.attack_queued = false;
+    g_ctx.auto_ult_cooldown = 6.5f;
+
+    /* Initial gathering aura shockwave & war drum */
+    spawn_shockwave(p->position, 5.5f, 0.6f, 0.9f, 0.42f, 1.0f, 0.45f, 0.08f);
+    ui_audio_play_sfx(SFX_WAR_DRUM);
+}
+
+static void evaluate_melee_hit(GameState *state) {
+    const PlayerState *p = &state->player;
+    float reach = 5.4f;
+    float half_arc = 1.55f;
+    float damage = 48.0f;
+    float knock_h = 11.5f;
+    float knock_y = 7.2f;
+    bool is_finisher = false;
+
+    if (p->action == PLAYER_ATTACK_2) {
+        reach = 6.1f;
+        half_arc = 1.70f;
+        damage = 60.0f;
+        knock_h = 13.5f;
+        knock_y = 8.8f;
+    } else if (p->action == PLAYER_ATTACK_3) {
+        reach = 7.6f;
+        half_arc = COMBAT_PI + 0.1f;
+        damage = 105.0f;
+        knock_h = 18.5f;
+        knock_y = 12.0f;
+        is_finisher = true;
+    }
+
+    int hits = 0;
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        EnemyState *e = &state->enemies[i];
+        if (e->state != ENEMY_ALIVE && e->state != ENEMY_KNOCKBACK && e->state != ENEMY_TUMBLE) {
+            continue;
+        }
+
+        float dx = e->position.x - p->position.x;
+        float dz = e->position.z - p->position.z;
+        float dist = vec3_len_xz(dx, dz);
+        if (dist > reach) {
+            continue;
+        }
+
+        if (half_arc < COMBAT_PI) {
+            float angle_to_enemy = atan2f(dx, dz);
+            float diff = fabsf(wrap_angle(angle_to_enemy - p->yaw));
+            if (diff > half_arc && dist > 1.8f) {
+                continue;
+            }
+        }
+
+        Vec3 kdir;
+        if (dist > 1e-4f) {
+            kdir.x = dx / dist;
+            kdir.y = 0.0f;
+            kdir.z = dz / dist;
+        } else {
+            kdir.x = sinf(p->yaw);
+            kdir.y = 0.0f;
+            kdir.z = cosf(p->yaw);
+        }
+
+        apply_enemy_hit(state, i, damage, kdir,
+                        knock_h * rng_range(0.88f, 1.16f),
+                        knock_y * rng_range(0.85f, 1.18f),
+                        false);
+        hits++;
+    }
+
+    if (hits > 0) {
+        /* Hitstop + camera shake + SFX */
+        float stop_dur = is_finisher ? 0.055f : 0.032f;
+        if (state->combat.hitstop_timer < stop_dur) {
+            state->combat.hitstop_timer = stop_dur;
+        }
+        float shake_add = is_finisher ? 0.62f : (0.24f + clampf((float)hits * 0.025f, 0.0f, 0.22f));
+        state->camera.shake_intensity = clampf(state->camera.shake_intensity + shake_add, 0.0f, 1.5f);
+
+        if (g_ctx.hit_sfx_cooldown <= 0.0f) {
+            ui_audio_play_sfx(SFX_HIT);
+            g_ctx.hit_sfx_cooldown = 0.05f;
+        }
+        if (is_finisher) {
+            ui_audio_play_sfx(SFX_EXPLOSION);
+        }
+    }
+}
+
+static void detonate_inferno_ultimate(GameState *state) {
+    const PlayerState *p = &state->player;
+    const float blast_radius = 16.5f;
+
+    emit_inferno_explosion_vfx(p->position);
+    ui_audio_play_sfx(SFX_EXPLOSION);
+
+    int hits = 0;
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        EnemyState *e = &state->enemies[i];
+        if (e->state == ENEMY_INACTIVE || e->state == ENEMY_DEAD) {
+            continue;
+        }
+
+        float dx = e->position.x - p->position.x;
+        float dz = e->position.z - p->position.z;
+        float dist = vec3_len_xz(dx, dz);
+        if (dist > blast_radius) {
+            continue;
+        }
+
+        Vec3 kdir;
+        if (dist > 1e-4f) {
+            kdir.x = dx / dist;
+            kdir.y = 0.0f;
+            kdir.z = dz / dist;
+        } else {
+            float a = rng_range(0.0f, COMBAT_TWO_PI);
+            kdir.x = cosf(a);
+            kdir.y = 0.0f;
+            kdir.z = sinf(a);
+        }
+
+        float falloff = 1.0f - (dist / blast_radius) * 0.45f;
+        apply_enemy_hit(state, i, 130.0f * falloff, kdir,
+                        rng_range(21.0f, 29.0f) * falloff,
+                        rng_range(13.5f, 19.5f) * falloff,
+                        true);
+        hits++;
+    }
+
+    state->combat.hitstop_timer = 0.085f;
+    state->camera.shake_intensity = 1.45f;
+    if (hits > 0 && g_ctx.hit_sfx_cooldown <= 0.0f) {
+        ui_audio_play_sfx(SFX_HIT);
+        g_ctx.hit_sfx_cooldown = 0.06f;
+    }
+}
+
 
 void combat_init(GameState *state) { (void)state; }
 void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
