@@ -229,6 +229,208 @@ static Vec3 vec3_cross(Vec3 a, Vec3 b) {
     return r;
 }
 
+/* -------------------------------------------------------------------------- */
+/* VFX Pool Spawners                                                          */
+/* -------------------------------------------------------------------------- */
+
+static void spawn_particle(ParticleKind kind, Vec3 pos, Vec3 vel,
+                           float lifetime, float size_start, float size_end,
+                           float r, float g, float b, float a) {
+    Particle *p = &g_ctx.particles[g_ctx.particle_cursor];
+    g_ctx.particle_cursor = (g_ctx.particle_cursor + 1) % MAX_PARTICLES;
+
+    p->active = true;
+    p->kind = kind;
+    p->pos = pos;
+    p->vel = vel;
+    p->age = 0.0f;
+    p->lifetime = lifetime;
+    p->size_start = size_start;
+    p->size_end = size_end;
+    p->r = r;
+    p->g = g;
+    p->b = b;
+    p->a = a;
+}
+
+static void spawn_slash_arc(Vec3 origin, float yaw,
+                            float start_angle, float end_angle,
+                            float inner_radius, float outer_radius,
+                            float height, float tilt_x, float tilt_z,
+                            float lifetime, float r, float g, float b) {
+    SlashArc *s = &g_ctx.slash_arcs[g_ctx.slash_cursor];
+    g_ctx.slash_cursor = (g_ctx.slash_cursor + 1) % MAX_SLASH_ARCS;
+
+    s->active = true;
+    s->origin = origin;
+    s->yaw = yaw;
+    s->start_angle = start_angle;
+    s->end_angle = end_angle;
+    s->inner_radius = inner_radius;
+    s->outer_radius = outer_radius;
+    s->height = height;
+    s->tilt_x = tilt_x;
+    s->tilt_z = tilt_z;
+    s->age = 0.0f;
+    s->lifetime = lifetime;
+    s->r = r;
+    s->g = g;
+    s->b = b;
+}
+
+static void spawn_shockwave(Vec3 origin, float start_r, float end_r,
+                            float ring_width, float lifetime,
+                            float r, float g, float b) {
+    Shockwave *w = &g_ctx.shockwaves[g_ctx.shockwave_cursor];
+    g_ctx.shockwave_cursor = (g_ctx.shockwave_cursor + 1) % MAX_SHOCKWAVES;
+
+    w->active = true;
+    w->origin = origin;
+    w->start_radius = start_r;
+    w->end_radius = end_r;
+    w->ring_width = ring_width;
+    w->age = 0.0f;
+    w->lifetime = lifetime;
+    w->r = r;
+    w->g = g;
+    w->b = b;
+}
+
+static void emit_hit_sparks(Vec3 pos, Vec3 knock_dir, int count, bool fiery) {
+    for (int i = 0; i < count; ++i) {
+        float spread_a = rng_range(0.0f, COMBAT_TWO_PI);
+        float spread_s = rng_range(2.5f, 9.5f);
+        Vec3 vel;
+        vel.x = knock_dir.x * rng_range(3.0f, 8.0f) + cosf(spread_a) * spread_s;
+        vel.y = rng_range(3.5f, 10.5f);
+        vel.z = knock_dir.z * rng_range(3.0f, 8.0f) + sinf(spread_a) * spread_s;
+
+        if (fiery) {
+            spawn_particle(PARTICLE_EMBER, pos, vel,
+                           rng_range(0.30f, 0.70f),
+                           rng_range(0.18f, 0.34f), 0.03f,
+                           1.0f, rng_range(0.35f, 0.65f), 0.08f, 1.0f);
+        } else {
+            spawn_particle(PARTICLE_SPARK, pos, vel,
+                           rng_range(0.18f, 0.42f),
+                           rng_range(0.12f, 0.24f), 0.02f,
+                           1.0f, rng_range(0.75f, 0.95f), rng_range(0.25f, 0.55f), 1.0f);
+        }
+    }
+}
+
+static void emit_ground_dust(Vec3 pos, int count, float speed_scale) {
+    for (int i = 0; i < count; ++i) {
+        float ang = rng_range(0.0f, COMBAT_TWO_PI);
+        float spd = rng_range(1.2f, 3.8f) * speed_scale;
+        Vec3 p = {pos.x + cosf(ang) * 0.25f, 0.15f, pos.z + sinf(ang) * 0.25f};
+        Vec3 v = {cosf(ang) * spd, rng_range(0.8f, 2.4f), sinf(ang) * spd};
+        spawn_particle(PARTICLE_DUST, p, v,
+                       rng_range(0.35f, 0.65f),
+                       rng_range(0.30f, 0.55f), rng_range(0.85f, 1.35f),
+                       0.68f, 0.56f, 0.44f, 0.45f);
+    }
+}
+
+static void emit_inferno_explosion_vfx(Vec3 center) {
+    /* Concentric fiery ground shockwaves */
+    spawn_shockwave(center, 0.8f, 17.5f, 2.6f, 0.68f, 1.0f, 0.38f, 0.05f);
+    spawn_shockwave(center, 0.5f, 14.0f, 1.6f, 0.52f, 1.0f, 0.82f, 0.25f);
+    spawn_shockwave(center, 0.3f, 9.5f, 1.1f, 0.38f, 1.0f, 0.96f, 0.72f);
+
+    /* Radial fire plumes */
+    for (int i = 0; i < 95; ++i) {
+        float ang = rng_range(0.0f, COMBAT_TWO_PI);
+        float spd = rng_range(5.0f, 22.0f);
+        Vec3 pos = {center.x + cosf(ang) * rng_range(0.2f, 1.8f),
+                    rng_range(0.3f, 1.6f),
+                    center.z + sinf(ang) * rng_range(0.2f, 1.8f)};
+        Vec3 vel = {cosf(ang) * spd, rng_range(2.5f, 13.5f), sinf(ang) * spd};
+        spawn_particle(PARTICLE_FIRE_PLUME, pos, vel,
+                       rng_range(0.45f, 0.95f),
+                       rng_range(0.65f, 1.35f), rng_range(1.6f, 2.8f),
+                       1.0f, rng_range(0.22f, 0.58f), 0.04f, 0.92f);
+    }
+
+    /* Rising volcanic fire pillar & golden embers */
+    for (int i = 0; i < 120; ++i) {
+        float ang = rng_range(0.0f, COMBAT_TWO_PI);
+        float rad = rng_range(0.2f, 4.5f);
+        Vec3 pos = {center.x + cosf(ang) * rad,
+                    rng_range(0.2f, 2.2f),
+                    center.z + sinf(ang) * rad};
+        Vec3 vel = {cosf(ang) * rng_range(1.5f, 10.0f),
+                    rng_range(8.0f, 22.0f),
+                    sinf(ang) * rng_range(1.5f, 10.0f)};
+        spawn_particle(PARTICLE_EMBER, pos, vel,
+                       rng_range(0.55f, 1.25f),
+                       rng_range(0.18f, 0.38f), 0.04f,
+                       1.0f, rng_range(0.55f, 0.92f), 0.15f, 1.0f);
+    }
+
+    /* Dust shock ring */
+    emit_ground_dust(center, 36, 3.2f);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Enemy Pool Spawning & Spatial Grid                                         */
+/* -------------------------------------------------------------------------- */
+
+static void spawn_enemy_at_slot(GameState *state, int idx, float min_dist, float max_dist) {
+    EnemyState *e = &state->enemies[idx];
+    EnemyAux *aux = &g_ctx.enemy_aux[idx];
+
+    float angle = rng_range(0.0f, COMBAT_TWO_PI);
+    float dist = rng_range(min_dist, max_dist);
+    float px = state->player.position.x;
+    float pz = state->player.position.z;
+
+    e->position.x = clampf(px + sinf(angle) * dist, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+    e->position.y = 0.0f;
+    e->position.z = clampf(pz + cosf(angle) * dist, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+    e->velocity = (Vec3){0.0f, 0.0f, 0.0f};
+    e->rotation = (Vec3){0.0f, 0.0f, 0.0f};
+    e->yaw = atan2f(px - e->position.x, pz - e->position.z);
+    e->hp = ENEMY_MAX_HP;
+    e->state_timer = 0.0f;
+    e->state = ENEMY_ALIVE;
+
+    aux->angular_vel = (Vec3){0.0f, 0.0f, 0.0f};
+    aux->orbit_angle = (COMBAT_TWO_PI * (float)idx) / (float)MAX_ENEMIES + rng_range(-0.15f, 0.15f);
+    aux->preferred_radius = 2.4f + (float)(idx % 5) * 0.85f;
+    aux->move_speed = rng_range(4.3f, 5.7f);
+    aux->hit_flash = 0.0f;
+    aux->anim_phase = rng_range(0.0f, COMBAT_TWO_PI);
+    aux->attack_cooldown = rng_range(0.5f, 1.8f);
+    aux->bounced = false;
+    aux->kill_counted = false;
+    aux->inferno_hit = false;
+}
+
+static int grid_cell_index(float x, float z) {
+    int cx = (int)floorf((x - GRID_WORLD_MIN) / GRID_CELL_SIZE);
+    int cz = (int)floorf((z - GRID_WORLD_MIN) / GRID_CELL_SIZE);
+    if (cx < 0) cx = 0;
+    if (cx >= GRID_DIM) cx = GRID_DIM - 1;
+    if (cz < 0) cz = 0;
+    if (cz >= GRID_DIM) cz = GRID_DIM - 1;
+    return cz * GRID_DIM + cx;
+}
+
+static void rebuild_spatial_grid(const GameState *state) {
+    for (int i = 0; i < GRID_CELLS; ++i) {
+        g_ctx.grid_head[i] = -1;
+    }
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        g_ctx.grid_next[i] = -1;
+        if (state->enemies[i].state == ENEMY_ALIVE) {
+            int cell = grid_cell_index(state->enemies[i].position.x, state->enemies[i].position.z);
+            g_ctx.grid_next[i] = g_ctx.grid_head[cell];
+            g_ctx.grid_head[cell] = i;
+        }
+    }
+}
+
 
 void combat_init(GameState *state) { (void)state; }
 void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
