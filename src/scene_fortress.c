@@ -12,9 +12,29 @@ static float elapsed;
 static GLuint stone, scenery;
 static uint32_t seed;
 
+typedef struct {
+    Vec3 pos;
+    float age, life, size, phase;
+} Particle;
+
+static Particle leaves[LEAVES], smoke[SMOKE];
+
 static float random01(void) {
     seed=1664525u*seed+1013904223u;
     return (seed>>8)*(1.f/16777216.f);
+}
+
+static void spawn(Particle *p, bool ash, bool initial) {
+    p->phase=random01()*tau;
+    p->life=ash ? 5+random01()*6 : 7+random01()*9;
+    p->age=initial ? random01()*p->life : 0;
+    p->size=ash ? .7f+random01() : .047f+.07f*random01();
+    if (ash) {
+        float side=random01()<.5f ? -1 : 1;
+        p->pos=(Vec3){side*(8+random01()*17),.3f,-24+random01()*5};
+    } else {
+        p->pos=(Vec3){random01()*60-34,7+random01()*9,random01()*52-26};
+    }
 }
 
 static void color(unsigned int c) {
@@ -143,6 +163,60 @@ static void fortress(void) {
     }
 }
 
+static void crown(float x,float y,float z,float r,unsigned int c) {
+    color(c);
+    glBegin(GL_TRIANGLE_STRIP);
+    for (int j=0;j<=7;j++) {
+        float a=tau*j/7;
+        float u=cosf(a), v=sinf(a);
+        glNormal3f(u,-.6f,v);
+        glVertex3f(x+.62f*r*u,y-.55f*r,z+.62f*r*v);
+        glNormal3f(u,.35f,v);
+        glVertex3f(x+r*u,y,z+r*v);
+    }
+    glEnd();
+    glBegin(GL_TRIANGLE_FAN);
+    glNormal3f(0,1,0);
+    glVertex3f(x,y+.85f*r,z);
+    for (int j=0;j<=7;j++) {
+        float a=tau*j/7;
+        glNormal3f(cosf(a),1,sinf(a));
+        glVertex3f(x+r*cosf(a),y,z+r*sinf(a));
+    }
+    glEnd();
+}
+
+static void grove(void) {
+    static const unsigned int maple[]={0xc02a12,0xf84c13,0x99201a,0xe39514,0xffbf26,0xef6210};
+    for (int i=0;i<TREES;i++) {
+        float x=(i%2?1:-1)*(19+6*sinf(i*2.7f)), z=-19+5.2f*(i/2);
+        glPushMatrix();
+        glTranslatef(x,0,z);
+        float h=.93f+.24f*cosf(i*3.7f);
+        glScalef(h,h,h);
+        box(0,2.4f,0,.5f,4.8f,.48f,0x532f25);
+        for (int j=0;j<7;j++) {
+            glRotatef(137,0,1,0);
+            glPushMatrix();
+            glTranslatef(0,2.2f+j*.39f,0);
+            glRotatef(-46,0,0,1);
+            box(0,1.18f,0,.22f,2.5f,.21f,0x603628);
+            glPopMatrix();
+            for (int k=0;k<3;k++) {
+                crown(1.2f+.67f*k,4.24f+.37f*j-.24f*k,.55f*(k-1),
+                      1.72f-.25f*k,maple[3*((i/2+i)%2)+(k+j)%3]);
+            }
+            for (int k=0;k<8;k++) {
+                float a=k*2.4f+j;
+                crown(2.91f+.74f*cosf(a),3.81f+.37f*j+.55f*sinf(a*3),
+                      .45f+1.12f*sinf(a),.54f+.18f*cosf(4*a),
+                      maple[3*((i/2+i)%2)+(k+j)%3]);
+            }
+        }
+        glPopMatrix();
+    }
+}
+
 static void banners(void) {
     for (int i=0;i<FLAGS;i++) {
         float x=(i%2?1:-1)*(8.4f+3.9f*(i/2));
@@ -205,9 +279,81 @@ static void sunset(Vec3 eye,float sun_x) {
 }
 
 /* CPU billboard batches: three vertices per wedge, one draw per pool. */
+typedef struct { GLfloat xyz[3]; GLubyte rgba[4]; } Vertex;
+static Vertex mist[SMOKE*12*3], foliage[LEAVES*10*3];
+
+static Vertex point(Vec3 center,Vec3 right,Vec3 up,float x,float y,
+                    unsigned int c,unsigned char alpha) {
+    return (Vertex){{center.x+x*right.x+y*up.x,center.y+x*right.y+y*up.y,
+                     center.z+x*right.z+y*up.z},{c>>16,(c>>8)&255,c&255,alpha}};
+}
+
+static void batch(Vertex *data,int count) {
+    glVertexPointer(3,GL_FLOAT,sizeof(Vertex),data->xyz);
+    glColorPointer(4,GL_UNSIGNED_BYTE,sizeof(Vertex),data->rgba);
+    glDrawArrays(GL_TRIANGLES,0,count);
+}
+
+static void particles(void) {
+    GLfloat view[16];
+    glGetFloatv(GL_MODELVIEW_MATRIX,view);
+    Vec3 right={view[0],view[4],view[8]}, up={view[1],view[5],view[9]};
+    glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisable(GL_LIGHTING);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    int n=0;
+    for (int i=0;i<SMOKE;i++) {
+        Particle p=smoke[i];
+        float t=p.age/p.life, r=p.size*(.45f+2*t);
+        Vec3 c=p.pos;
+        c.x+=p.age*.65f+sinf(p.phase+p.age);
+        c.y+=p.age*.92f;
+        Vertex center=point(c,right,up,0,0,0x69545a,92*sinf(.5f*tau*t));
+        Vertex prev=point(c,right,up,r,0,0xb39a90,0);
+        for (int j=1;j<=12;j++) {
+            float a=tau*j/12;
+            mist[n++]=center;
+            mist[n++]=prev;
+            prev=point(c,right,up,r*cosf(a),r*sinf(a),0xb39a90,0);
+            mist[n++]=prev;
+        }
+    }
+    batch(mist,n);
+    n=0;
+    for (int i=0;i<LEAVES;i++) {
+        Particle p=leaves[i];
+        float t=p.age/p.life, a=p.phase+2*p.age;
+        Vec3 c=p.pos;
+        c.y*=1-t;
+        c.x+=.75f*p.age+1.15f*sinf(a);
+        c.z+=.83f*cosf(a*.74f);
+        unsigned int tint=i%3 ? 0xe7440e:0xffbc24;
+        unsigned char alpha=245*fminf(1,12*fminf(t,1-t));
+        Vertex center=point(c,right,up,0,0,0xa62412,alpha);
+        Vertex prev=point(c,right,up,p.size*cosf(a),p.size*sinf(a)*cosf(a*.6f),tint,alpha);
+        for (int j=1;j<=10;j++) {
+            float b=a+j*tau/10, r=j%2?p.size*.42f:p.size;
+            foliage[n++]=center;
+            foliage[n++]=prev;
+            prev=point(c,right,up,r*cosf(b),r*sinf(b)*cosf(a*.6f),tint,alpha);
+            foliage[n++]=prev;
+        }
+    }
+    batch(foliage,n);
+    glPopClientAttrib();
+}
+
 void scene_fortress_init(void) {
     elapsed=0;
     seed=0xadc318u;
+    for (int i=0;i<LEAVES;i++) spawn(&leaves[i],false,true);
+    for (int i=0;i<SMOKE;i++) spawn(&smoke[i],true,true);
     if (!wglGetCurrentContext()) return;
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     make_stone();
@@ -216,6 +362,9 @@ void scene_fortress_init(void) {
         glNewList(scenery,GL_COMPILE);
         fortress();
         glEndList();
+        glNewList(scenery+1,GL_COMPILE);
+        grove();
+        glEndList();
     }
     glPopAttrib();
 }
@@ -223,6 +372,14 @@ void scene_fortress_init(void) {
 void scene_fortress_update(float dt) {
     if (dt<=0) return;
     elapsed+=dt;
+    for (int i=0;i<LEAVES;i++) {
+        leaves[i].age+=dt;
+        if (leaves[i].age>=leaves[i].life) spawn(&leaves[i],false,false);
+    }
+    for (int i=0;i<SMOKE;i++) {
+        smoke[i].age+=dt;
+        if (smoke[i].age>=smoke[i].life) spawn(&smoke[i],true,false);
+    }
 }
 
 void scene_fortress_render(const CameraState *cam) {
@@ -236,6 +393,7 @@ void scene_fortress_render(const CameraState *cam) {
     sunset(cam->position,sun[0]);
     GLfloat light[]={1,.76f+.06f*sinf(.43f*elapsed),.57f,1};
     const GLfloat ambient[]={.56f,.48f,.56f,1};
+    const GLfloat shade[]={.21f,.16f,.2f,1}, black[]={0,0,0,1};
     glEnable(GL_LIGHTING);
     glEnable(GL_NORMALIZE);
     for (int i=1;i<8;i++) glDisable(GL_LIGHT0+i);
@@ -249,6 +407,21 @@ void scene_fortress_render(const CameraState *cam) {
     if (scenery) glCallList(scenery);
     else fortress();
     banners();
+    if (scenery) glCallList(scenery+1);
+    else grove();
+
+    /* Flatten the same canopy meshes along the light vector onto the slabs. */
+    GLfloat projection[]={1,0,0,0, -sun[0],0,-sun[2],0, 0,0,1,0, 0,.006f,0,1};
+    glPushMatrix();
+    glMultMatrixf(projection);
+    glDisable(GL_COLOR_MATERIAL);
+    glDisable(GL_LIGHT0);
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT,black);
+    glMaterialfv(GL_FRONT_AND_BACK,GL_EMISSION,shade);
+    if (scenery) glCallList(scenery+1);
+    else grove();
+    glPopMatrix();
+    particles();
     glPopAttrib();
 }
 
