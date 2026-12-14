@@ -217,19 +217,17 @@ void engine_run(GameState *state) {
         engine_render_reset_draw_counter();
         engine_render_begin_frame(&state->camera, state->player.position, state->elapsed_time);
 
-        /* Pass 1: Shadow Map */
+        /* Pass 1: Shadow Map (for instanced shaders) */
         engine_render_begin_shadow_pass();
-        scene_fortress_render(&state->camera);
-        character_lubu_render(&state->player);
         combat_render_enemies_and_vfx(state);
-        engine_render_draw_fallback_if_empty(state);
 
-        /* Pass 2: HDR Scene + Sky */
+        /* Pass 2: HDR Scene + Fixed-Pipeline Character/Fortress + Instanced Combat */
         engine_render_begin_hdr_pass();
+        engine_render_sync_fixed_pipeline();
         scene_fortress_render(&state->camera);
         character_lubu_render(&state->player);
+        engine_render_bind_lit_program();
         combat_render_enemies_and_vfx(state);
-        engine_render_draw_fallback_if_empty(state);
 
         /* Pass 3: Bloom + ACES Composite -> 1920x1080 Final FBO */
         engine_render_end_hdr_and_composite(s_plat.win_width, s_plat.win_height);

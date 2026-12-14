@@ -40,6 +40,8 @@ void engine_render_set_sun(Vec3 direction, Vec3 color, float intensity);
 void engine_render_begin_frame(const CameraState *cam, Vec3 focus_point, float elapsed_time);
 void engine_render_begin_shadow_pass(void);
 void engine_render_begin_hdr_pass(void);
+void engine_render_sync_fixed_pipeline(void);
+void engine_render_bind_lit_program(void);
 void engine_render_end_hdr_and_composite(int window_width, int window_height);
 void engine_render_bind_final_fbo(void);
 void engine_render_present_final_fbo(int window_width, int window_height);

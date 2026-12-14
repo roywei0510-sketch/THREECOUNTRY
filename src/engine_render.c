@@ -605,6 +605,21 @@ void engine_render_begin_hdr_pass(void) {
     glEnable(GL_CULL_FACE);
 
     /* Bind Lit Main Shader */
+    engine_render_bind_lit_program();
+}
+
+void engine_render_sync_fixed_pipeline(void) {
+    g_gl.glUseProgram(0);
+    g_gl.glBindVertexArray(0);
+    g_gl.glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glMatrixMode(GL_PROJECTION);
+    glLoadMatrixf(s_r.proj_mat.m);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadMatrixf(s_r.view_mat.m);
+}
+
+void engine_render_bind_lit_program(void) {
     g_gl.glUseProgram(s_r.lit_prog);
     g_gl.glUniformMatrix4fv(g_gl.glGetUniformLocation(s_r.lit_prog, "uViewProj"),
                             1, GL_FALSE, s_r.view_proj_mat.m);
