@@ -431,6 +431,195 @@ static void rebuild_spatial_grid(const GameState *state) {
     }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Hit Application & Enemy State Machine                                      */
+/* -------------------------------------------------------------------------- */
+
+static void apply_enemy_hit(GameState *state, int idx, float damage,
+                            Vec3 knock_dir, float horiz_impulse, float up_impulse,
+                            bool is_inferno) {
+    EnemyState *e = &state->enemies[idx];
+    EnemyAux *aux = &g_ctx.enemy_aux[idx];
+
+    e->hp -= damage;
+    if (e->hp < 0.0f) {
+        e->hp = 0.0f;
+    }
+
+    e->state = ENEMY_KNOCKBACK;
+    e->state_timer = is_inferno ? 0.24f : 0.16f;
+    e->velocity.x = knock_dir.x * horiz_impulse;
+    e->velocity.y = up_impulse;
+    e->velocity.z = knock_dir.z * horiz_impulse;
+
+    aux->bounced = false;
+    aux->hit_flash = 0.22f;
+    aux->inferno_hit = is_inferno;
+    aux->angular_vel.x = rng_range(8.0f, 15.0f) * (rng_float01() < 0.5f ? 1.0f : -1.0f);
+    aux->angular_vel.y = rng_range(-9.0f, 9.0f);
+    aux->angular_vel.z = rng_range(6.0f, 13.0f) * (rng_float01() < 0.5f ? 1.0f : -1.0f);
+
+    /* Update combo & ultimate charge */
+    state->combat.combo_count += 1u;
+    state->combat.combo_reset_timer = 4.0f;
+    if (!is_inferno) {
+        state->player.ult_charge = clampf(state->player.ult_charge + 2.4f, 0.0f, 100.0f);
+    }
+
+    /* Count lethal blow immediately so HUD reflects kills crisply */
+    if (e->hp <= 0.0f && !aux->kill_counted) {
+        aux->kill_counted = true;
+        state->combat.kill_count += 1u;
+        state->player.hp = clampf(state->player.hp + 4.0f, 0.0f, state->player.max_hp);
+    }
+
+    Vec3 hit_pos = {e->position.x, e->position.y + 1.15f, e->position.z};
+    emit_hit_sparks(hit_pos, knock_dir, is_inferno ? 7 : 5, is_inferno);
+}
+
+static void update_enemies(GameState *state, float dt) {
+    rebuild_spatial_grid(state);
+
+    const float px = state->player.position.x;
+    const float pz = state->player.position.z;
+    int active_count = 0;
+
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        EnemyState *e = &state->enemies[i];
+        EnemyAux *aux = &g_ctx.enemy_aux[i];
+
+        if (aux->hit_flash > 0.0f) {
+            aux->hit_flash -= dt;
+            if (aux->hit_flash < 0.0f) aux->hit_flash = 0.0f;
+        }
+
+        switch (e->state) {
+            case ENEMY_INACTIVE:
+                break;
+
+            case ENEMY_ALIVE: {
+                active_count++;
+                aux->anim_phase += dt * 7.5f;
+
+                /* Active surrounding pathfinding */
+                float to_px = px - e->position.x;
+                float to_pz = pz - e->position.z;
+                float dist_p = vec3_len_xz(to_px, to_pz);
+
+                float desired_x = px;
+                float desired_z = pz;
+                if (dist_p < 14.0f) {
+                    /* Orbit slowly around player to create dynamic encirclement */
+                    aux->orbit_angle = wrap_angle(aux->orbit_angle + dt * 0.22f * ((i & 1) ? 1.0f : -1.0f));
+                    desired_x = px + sinf(aux->orbit_angle) * aux->preferred_radius;
+                    desired_z = pz + cosf(aux->orbit_angle) * aux->preferred_radius;
+                }
+
+                float steer_x = desired_x - e->position.x;
+                float steer_z = desired_z - e->position.z;
+                float steer_len = vec3_len_xz(steer_x, steer_z);
+                if (steer_len > 0.05f) {
+                    steer_x /= steer_len;
+                    steer_z /= steer_len;
+                } else {
+                    steer_x = 0.0f;
+                    steer_z = 0.0f;
+                }
+
+                /* Crowd separation using spatial hash grid */
+                float sep_x = 0.0f;
+                float sep_z = 0.0f;
+                int cx = (int)floorf((e->position.x - GRID_WORLD_MIN) / GRID_CELL_SIZE);
+                int cz = (int)floorf((e->position.z - GRID_WORLD_MIN) / GRID_CELL_SIZE);
+                const float min_sep = ENEMY_SEPARATION_RADIUS;
+                const float min_sep_sq = min_sep * min_sep;
+
+                for (int dz = -1; dz <= 1; ++dz) {
+                    int nz = cz + dz;
+                    if (nz < 0 || nz >= GRID_DIM) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int nx = cx + dx;
+                        if (nx < 0 || nx >= GRID_DIM) continue;
+
+                        int other = g_ctx.grid_head[nz * GRID_DIM + nx];
+                        while (other != -1) {
+                            if (other != i) {
+                                float ox = e->position.x - state->enemies[other].position.x;
+                                float oz = e->position.z - state->enemies[other].position.z;
+                                float dsq = ox * ox + oz * oz;
+                                if (dsq < min_sep_sq) {
+                                    if (dsq > 1e-5f) {
+                                        float d = sqrtf(dsq);
+                                        float push = (min_sep - d) / min_sep;
+                                        sep_x += (ox / d) * push * 3.6f;
+                                        sep_z += (oz / d) * push * 3.6f;
+                                    } else {
+                                        float a = (float)(i * 37 % 360) * (COMBAT_PI / 180.0f);
+                                        sep_x += cosf(a) * 2.5f;
+                                        sep_z += sinf(a) * 2.5f;
+                                    }
+                                }
+                            }
+                            other = g_ctx.grid_next[other];
+                        }
+                    }
+                }
+
+                /* Soft push away from player center so enemies do not clip inside Lu Bu */
+                if (dist_p < PLAYER_SEPARATION_RADIUS) {
+                    if (dist_p > 1e-4f) {
+                        float push = (PLAYER_SEPARATION_RADIUS - dist_p) / PLAYER_SEPARATION_RADIUS;
+                        sep_x -= (to_px / dist_p) * push * 5.0f;
+                        sep_z -= (to_pz / dist_p) * push * 5.0f;
+                    }
+                }
+
+                float target_vx = steer_x * aux->move_speed + sep_x * 2.8f;
+                float target_vz = steer_z * aux->move_speed + sep_z * 2.8f;
+
+                /* Clamp horizontal crowd speed */
+                float spd = vec3_len_xz(target_vx, target_vz);
+                float max_spd = aux->move_speed * 1.45f;
+                if (spd > max_spd) {
+                    target_vx = (target_vx / spd) * max_spd;
+                    target_vz = (target_vz / spd) * max_spd;
+                }
+
+                float blend = clampf(dt * 8.0f, 0.0f, 1.0f);
+                e->velocity.x = lerpf(e->velocity.x, target_vx, blend);
+                e->velocity.y = 0.0f;
+                e->velocity.z = lerpf(e->velocity.z, target_vz, blend);
+
+                e->position.x = clampf(e->position.x + e->velocity.x * dt,
+                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.y = 0.0f;
+                e->position.z = clampf(e->position.z + e->velocity.z * dt,
+                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+
+                /* Smoothly recover upright posture and face player */
+                e->rotation.x = lerpf(e->rotation.x, 0.0f, clampf(dt * 10.0f, 0.0f, 1.0f));
+                e->rotation.y = 0.0f;
+                e->rotation.z = lerpf(e->rotation.z, 0.0f, clampf(dt * 10.0f, 0.0f, 1.0f));
+                if (dist_p > 0.05f) {
+                    float face_yaw = atan2f(to_px, to_pz);
+                    e->yaw = turn_towards(e->yaw, face_yaw, dt * 8.5f);
+                }
+
+                /* Minor pressure poke when close (never kills player in demo) */
+                if (aux->attack_cooldown > 0.0f) {
+                    aux->attack_cooldown -= dt;
+                } else if (dist_p < 2.2f && state->player.action != PLAYER_ULTIMATE_INFERNO) {
+                    aux->attack_cooldown = rng_range(1.6f, 2.8f);
+                    if (state->player.hp > state->player.max_hp * 0.25f) {
+                        state->player.hp -= 2.0f;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    state->active_enemy_count = active_count;
+}
 
 void combat_init(GameState *state) { (void)state; }
 void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
