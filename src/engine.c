@@ -50,6 +50,85 @@ static LRESULT CALLBACK engine_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
     }
 }
 
+typedef struct {
+    float min_x, max_x;
+    float min_y, max_y;
+    float min_z, max_z;
+} CamWallBox;
+
+static float ray_aabb_intersect(Vec3 orig, Vec3 delta, const CamWallBox *b) {
+    float tmin = 0.0f;
+    float tmax = 1.0f;
+
+    const float o[3] = {orig.x, orig.y, orig.z};
+    const float d[3] = {delta.x, delta.y, delta.z};
+    const float lo[3] = {b->min_x, b->min_y, b->min_z};
+    const float hi[3] = {b->max_x, b->max_y, b->max_z};
+
+    for (int i = 0; i < 3; ++i) {
+        if (fabsf(d[i]) < 1e-6f) {
+            if (o[i] < lo[i] || o[i] > hi[i]) {
+                return 2.0f;
+            }
+        } else {
+            float inv = 1.0f / d[i];
+            float t1 = (lo[i] - o[i]) * inv;
+            float t2 = (hi[i] - o[i]) * inv;
+            if (t1 > t2) {
+                float tmp = t1;
+                t1 = t2;
+                t2 = tmp;
+            }
+            if (t1 > tmin) tmin = t1;
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) {
+                return 2.0f;
+            }
+        }
+    }
+    return tmin;
+}
+
+static Vec3 resolve_camera_wall_collision(Vec3 target, Vec3 pos) {
+    /* Expanded solid fortress walls & gatehouse AABBs (clearance=1.2m prevents near-plane clipping) */
+    static const CamWallBox walls[] = {
+        /* North Main Wall (z = -26.5) */
+        {-56.0f,  56.0f, -1.0f, 14.0f, -34.0f, -25.3f},
+        /* Central Gatehouse & Red Gate protrusion (x in [-7, 7], front z = -23.5) */
+        { -8.2f,   8.2f, -1.0f, 16.0f, -34.0f, -22.3f},
+        /* West Side Wall (inner face x = -32.0, z in [-26.5, 38.5]) */
+        {-38.0f, -30.8f, -1.0f, 12.0f, -28.0f,  39.7f},
+        /* East Side Wall (inner face x = +32.0, z in [-26.5, 38.5]) */
+        { 30.8f,  38.0f, -1.0f, 12.0f, -28.0f,  39.7f}
+    };
+    const int wall_count = (int)(sizeof(walls) / sizeof(walls[0]));
+
+    Vec3 delta = vec3_sub(pos, target);
+    float best_t = 1.0f;
+    for (int i = 0; i < wall_count; ++i) {
+        float hit_t = ray_aabb_intersect(target, delta, &walls[i]);
+        if (hit_t >= 0.0f && hit_t < best_t) {
+            best_t = hit_t;
+        }
+    }
+
+    Vec3 out = pos;
+    if (best_t < 1.0f) {
+        float safe_t = engine_clampf(best_t - 0.02f, 0.12f, 1.0f);
+        out = vec3_add(target, vec3_scale(delta, safe_t));
+        /* Slightly raise over-the-shoulder view when compressed against a wall */
+        out.y += (1.0f - safe_t) * 0.95f;
+    }
+
+    /* Final hard containment clamp so shake/lerp can never push camera into walls or floor */
+    out.x = engine_clampf(out.x, -30.7f, 30.7f);
+    float min_z = (fabsf(out.x) < 8.2f) ? -22.2f : -25.2f;
+    if (out.z < min_z) out.z = min_z;
+    if (out.z > 46.0f) out.z = 46.0f;
+    if (out.y < 0.75f) out.y = 0.75f;
+    return out;
+}
+
 static void update_back_tracking_camera(GameState *state, float real_dt) {
     CameraState *cam = &state->camera;
 
@@ -71,16 +150,14 @@ static void update_back_tracking_camera(GameState *state, float real_dt) {
 
     Vec3 p = state->player.position;
     Vec3 desired_target = {p.x, p.y + 1.45f, p.z};
-    Vec3 desired_pos = {
+    Vec3 raw_desired_pos = {
         p.x + sinf(s_plat.cam_orbit_yaw) * base_dist,
         p.y + cam_height,
         p.z + cosf(s_plat.cam_orbit_yaw) * base_dist
     };
-    desired_pos.x = engine_clampf(desired_pos.x, -30.8f, 30.8f);
-    if (desired_pos.z < -25.2f) desired_pos.z = -25.2f;
-    if (desired_pos.z > 46.0f) desired_pos.z = 46.0f;
+    Vec3 desired_pos = resolve_camera_wall_collision(desired_target, raw_desired_pos);
 
-    float smooth = engine_clampf(real_dt * 10.0f, 0.0f, 1.0f);
+    float smooth = engine_clampf(real_dt * 12.0f, 0.0f, 1.0f);
     cam->target = vec3_lerp(cam->target, desired_target, smooth);
     cam->position = vec3_lerp(cam->position, desired_pos, smooth);
 
@@ -94,6 +171,9 @@ static void update_back_tracking_camera(GameState *state, float real_dt) {
         cam->position = vec3_add(cam->position, shake);
         cam->target = vec3_add(cam->target, vec3_scale(shake, 0.4f));
     }
+
+    /* Enforce collision again after lerp + camera shake so camera never clips walls */
+    cam->position = resolve_camera_wall_collision(cam->target, cam->position);
 }
 
 int engine_init(GameState *state, int width, int height) {
