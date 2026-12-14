@@ -7,7 +7,7 @@
 ## 1. `feat/engine-core`（組員 1：引擎核心與渲染輸出）
 
 ```text
-你現在正在開發《赤霞關・破城之戰》的 `feat/engine-core` 分支，請先閱讀專案根目錄的 `AGENTS.md` 與 `include/` 下的所有標頭檔。
+你現在正在開發《虎牢關・無雙呂布》的 `feat/engine-core` 分支，請先閱讀專案根目錄的 `AGENTS.md` 與 `include/` 下的所有標頭檔。
 
 【負責範圍（僅限修改以下檔案）】
 - `src/main.c`、`src/engine.c`、`build.bat`、`CMakeLists.txt`（可視需要新增內部引擎工具 `.c/.h`，但不得修改其他組員的 `.c` 檔）。
@@ -25,10 +25,10 @@
 
 ---
 
-## 2. `feat/character-scene`（組員 2：呂布角色與赤霞關場景）
+## 2. `feat/character-scene`（組員 2：呂布角色與虎牢關場景）
 
 ```text
-你現在正在開發《赤霞關・破城之戰》的 `feat/character-scene` 分支，請先閱讀專案根目錄的 `AGENTS.md` 與 `include/game_types.h`、`include/character.h`、`include/scene.h`。
+你現在正在開發《虎牢關・無雙呂布》的 `feat/character-scene` 分支，請先閱讀專案根目錄的 `AGENTS.md` 與 `include/game_types.h`、`include/character.h`、`include/scene.h`。
 
 【負責範圍（僅限修改以下檔案）】
 - `src/character_lubu.c`
@@ -38,7 +38,7 @@
 1. 在 `src/character_lubu.c` 中以 3D 層級關節與程式化幾何造型建構主角「呂布」：
    - 外觀：黑金重甲、背後隨動作與風力擺動的紅色披風、頭戴雙長雉雞翎、手持方天畫戟。
    - 動畫：根據 `PlayerState->action`（`PLAYER_IDLE`、`PLAYER_RUN`、`PLAYER_ATTACK_1`、`PLAYER_ATTACK_2`、`PLAYER_ATTACK_3`、`PLAYER_ULTIMATE_INFERNO`）與 `action_timer` 實作流暢的全身與武器關鍵幀插值動畫。
-2. 在 `src/scene_fortress.c` 中建構大型中國古代城池戰場「赤霞關」：
+2. 在 `src/scene_fortress.c` 中建構大型中國古代城池戰場「虎牢關」：
    - 場景物件：漸層夕陽天空、大型紅色城門、古代磚石城牆與箭樓、隨風飄動軍旗、秋季紅黃楓樹、含紋理細節的石板戰場地面。
    - 環境特效：動態光影與陰影配合、使用物件池與批次渲染實作的空中飄落楓葉與戰場煙霧粒子。
 
@@ -52,7 +52,7 @@
 ## 3. `feat/combat-vfx`（組員 3：百人戰鬥與技能特效）
 
 ```text
-你現在正在開發《赤霞關・破城之戰》的 `feat/combat-vfx` 分支，請先閱讀專案根目錄的 `AGENTS.md` 與 `include/game_types.h`、`include/combat.h`、`include/ui_audio.h`。
+你現在正在開發《虎牢關・無雙呂布》的 `feat/combat-vfx` 分支，請先閱讀專案根目錄的 `AGENTS.md` 與 `include/game_types.h`、`include/combat.h`、`include/ui_audio.h`。
 
 【負責範圍（僅限修改以下檔案）】
 - `src/combat_vfx.c`
@@ -78,14 +78,14 @@
 ## 4. `feat/ui-audio`（組員 4：繁中介面與戰場音效）
 
 ```text
-你現在正在開發《赤霞關・破城之戰》的 `feat/ui-audio` 分支，請先閱讀專案根目錄的 `AGENTS.md` 與 `include/game_types.h`、`include/ui_audio.h`。
+你現在正在開發《虎牢關・無雙呂布》的 `feat/ui-audio` 分支，請先閱讀專案根目錄的 `AGENTS.md` 與 `include/game_types.h`、`include/ui_audio.h`。
 
 【負責範圍（僅限修改以下檔案）】
 - `src/ui_audio.c`
 
 【實作任務】
 1. 繁體中文古代戰爭風格 HUD（黑、紅、金配色）：
-   - 左上角顯示遊戲名稱「赤霞關・破城之戰」、呂布生命條、無雙／炎爆能量條與目前模式（手動遊玩／自動展示）。
+   - 左上角顯示遊戲名稱「虎牢關・無雙呂布」、呂布生命條、無雙／炎爆能量條與目前模式（手動遊玩／自動展示）。
    - 右側顯示大型金色連擊數字（`GameState->combat.combo_count`），連擊增加時帶有放大跳動動畫。
    - 建議使用 Windows GDI（`CreateDIBSection` + `DrawTextW`）在初始化時將繁體中文字串與數字預先繪製成 OpenGL 貼圖，確保單一 `.exe` 無外部字型檔依賴也能正常顯示。
 2. 程式化戰場音效系統：
@@ -102,7 +102,7 @@
 ## 5. `test/qa-playtest`（測試與整合驗收分支）
 
 ```text
-你現在正在負責《赤霞關・破城之戰》的 `test/qa-playtest` 測試分支，請先閱讀 `AGENTS.md`、`tests/QA_CHECKLIST.md` 與 `tests/smoke_test.c`。
+你現在正在負責《虎牢關・無雙呂布》的 `test/qa-playtest` 測試分支，請先閱讀 `AGENTS.md`、`tests/QA_CHECKLIST.md` 與 `tests/smoke_test.c`。
 
 【負責範圍（僅限修改以下檔案）】
 - `tests/smoke_test.c`、`tests/run_playtest.bat`、`tests/QA_CHECKLIST.md`（若發現遊戲模組 Bug，請回報明確檔案與行號，不要直接越權改動功能分支程式）。
