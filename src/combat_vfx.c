@@ -32,16 +32,16 @@
 #define GRID_CELL_SIZE 3.0f
 
 /* Pre-allocated VFX pools */
-#define MAX_PARTICLES 2400
-#define MAX_SLASH_ARCS 16
-#define MAX_SHOCKWAVES 16
+#define MAX_PARTICLES 3600
+#define MAX_SLASH_ARCS 32
+#define MAX_SHOCKWAVES 20
 
 /* Batched geometry buffer capacities */
 #define ENEMY_VERTS_PER_UNIT 132
 #define MAX_ENEMY_BATCH_VERTS (MAX_ENEMIES * ENEMY_VERTS_PER_UNIT)
 #define SHADOW_SEGMENTS 8
 #define MAX_SHADOW_BATCH_VERTS (MAX_ENEMIES * SHADOW_SEGMENTS * 3)
-#define MAX_VFX_BATCH_VERTS (MAX_PARTICLES * 6)
+#define MAX_VFX_BATCH_VERTS 72000
 
 typedef struct {
     Vec3 angular_vel;
@@ -61,8 +61,17 @@ typedef enum {
     PARTICLE_EMBER,
     PARTICLE_FIRE_PLUME,
     PARTICLE_DUST,
-    PARTICLE_TRAIL
+    PARTICLE_TRAIL,
+    PARTICLE_STARBURST,
+    PARTICLE_WIND_STREAK,
+    PARTICLE_DEBRIS
 } ParticleKind;
+
+typedef enum {
+    SLASH_STYLE_FIRE_CORE = 0,
+    SLASH_STYLE_WHITE_FILAMENT,
+    SLASH_STYLE_WIND_SHEAR
+} SlashStyle;
 
 typedef struct {
     bool active;
@@ -73,11 +82,13 @@ typedef struct {
     float lifetime;
     float size_start;
     float size_end;
+    float spin;
     float r, g, b, a;
 } Particle;
 
 typedef struct {
     bool active;
+    SlashStyle style;
     Vec3 origin;
     float yaw;
     float start_angle;
@@ -280,13 +291,14 @@ static void spawn_particle(ParticleKind kind, Vec3 pos, Vec3 vel,
     p->lifetime = lifetime;
     p->size_start = size_start;
     p->size_end = size_end;
+    p->spin = rng_range(0.0f, COMBAT_TWO_PI);
     p->r = r;
     p->g = g;
     p->b = b;
     p->a = a;
 }
 
-static void spawn_slash_arc(Vec3 origin, float yaw,
+static void spawn_slash_arc(SlashStyle style, Vec3 origin, float yaw,
                             float start_angle, float end_angle,
                             float inner_radius, float outer_radius,
                             float height, float tilt_x, float tilt_z,
@@ -295,6 +307,7 @@ static void spawn_slash_arc(Vec3 origin, float yaw,
     g_ctx.slash_cursor = (g_ctx.slash_cursor + 1) % MAX_SLASH_ARCS;
 
     s->active = true;
+    s->style = style;
     s->origin = origin;
     s->yaw = yaw;
     s->start_angle = start_angle;
@@ -329,50 +342,104 @@ static void spawn_shockwave(Vec3 origin, float start_r, float end_r,
     w->b = b;
 }
 
-static void emit_hit_sparks(Vec3 pos, Vec3 knock_dir, int count, bool fiery) {
+static void emit_hit_sparks(Vec3 pos, Vec3 knock_dir, Vec3 sweep_tangent, int count, bool fiery) {
+    /* Blazing impact starburst flash right at contact point */
+    spawn_particle(PARTICLE_STARBURST, pos, (Vec3){0.0f, 0.35f, 0.0f},
+                   fiery ? 0.16f : 0.12f,
+                   fiery ? 0.85f : 0.62f,
+                   fiery ? 1.85f : 1.35f,
+                   1.0f, fiery ? 0.52f : 0.72f, fiery ? 0.12f : 0.28f, 1.0f);
+
+    /* High-velocity directional metal spark needles (fountain + tangential jet) */
     for (int i = 0; i < count; ++i) {
         float spread_a = rng_range(0.0f, COMBAT_TWO_PI);
-        float spread_s = rng_range(2.5f, 9.5f);
+        float spread_s = rng_range(3.5f, 13.0f);
+        float jet_bias = (i < (count * 2) / 3) ? rng_range(12.0f, 26.0f) : rng_range(4.0f, 11.0f);
         Vec3 vel;
-        vel.x = knock_dir.x * rng_range(3.0f, 8.0f) + cosf(spread_a) * spread_s;
-        vel.y = rng_range(3.5f, 10.5f);
-        vel.z = knock_dir.z * rng_range(3.0f, 8.0f) + sinf(spread_a) * spread_s;
+        vel.x = knock_dir.x * rng_range(5.0f, 13.0f) + sweep_tangent.x * jet_bias + cosf(spread_a) * spread_s;
+        vel.y = rng_range(-1.8f, 11.5f);
+        vel.z = knock_dir.z * rng_range(5.0f, 13.0f) + sweep_tangent.z * jet_bias + sinf(spread_a) * spread_s;
 
-        if (fiery) {
+        if (fiery && (i % 4 == 0)) {
             spawn_particle(PARTICLE_EMBER, pos, vel,
-                           rng_range(0.30f, 0.70f),
-                           rng_range(0.18f, 0.34f), 0.03f,
-                           1.0f, rng_range(0.35f, 0.65f), 0.08f, 1.0f);
+                           rng_range(0.32f, 0.72f),
+                           rng_range(0.16f, 0.30f), 0.03f,
+                           1.0f, rng_range(0.32f, 0.60f), 0.05f, 1.0f);
         } else {
             spawn_particle(PARTICLE_SPARK, pos, vel,
-                           rng_range(0.18f, 0.42f),
-                           rng_range(0.12f, 0.24f), 0.02f,
-                           1.0f, rng_range(0.75f, 0.95f), rng_range(0.25f, 0.55f), 1.0f);
+                           rng_range(0.18f, 0.44f),
+                           rng_range(0.08f, 0.16f), 0.015f,
+                           1.0f, rng_range(0.42f, 0.78f), rng_range(0.06f, 0.22f), 1.0f);
         }
+    }
+
+    /* Tumbling battlefield debris splinters silhouetted against sky */
+    int debris_n = fiery ? 4 : 2;
+    for (int i = 0; i < debris_n; ++i) {
+        float a = rng_range(0.0f, COMBAT_TWO_PI);
+        Vec3 dvel = {
+            knock_dir.x * rng_range(3.5f, 9.0f) + cosf(a) * rng_range(2.0f, 6.5f),
+            rng_range(6.5f, 14.5f),
+            knock_dir.z * rng_range(3.5f, 9.0f) + sinf(a) * rng_range(2.0f, 6.5f)
+        };
+        spawn_particle(PARTICLE_DEBRIS, pos, dvel,
+                       rng_range(0.50f, 0.95f),
+                       rng_range(0.10f, 0.22f), rng_range(0.08f, 0.18f),
+                       0.22f, 0.15f, 0.10f, 0.92f);
     }
 }
 
 static void emit_ground_dust(Vec3 pos, int count, float speed_scale) {
     for (int i = 0; i < count; ++i) {
         float ang = rng_range(0.0f, COMBAT_TWO_PI);
-        float spd = rng_range(1.2f, 3.8f) * speed_scale;
-        Vec3 p = {pos.x + cosf(ang) * 0.25f, 0.15f, pos.z + sinf(ang) * 0.25f};
-        Vec3 v = {cosf(ang) * spd, rng_range(0.8f, 2.4f), sinf(ang) * spd};
+        float spd = rng_range(1.4f, 4.4f) * speed_scale;
+        Vec3 p = {pos.x + cosf(ang) * 0.35f, rng_range(0.12f, 0.42f), pos.z + sinf(ang) * 0.35f};
+        Vec3 v = {cosf(ang) * spd, rng_range(0.6f, 2.2f), sinf(ang) * spd};
         spawn_particle(PARTICLE_DUST, p, v,
-                       rng_range(0.35f, 0.65f),
-                       rng_range(0.30f, 0.55f), rng_range(0.85f, 1.35f),
-                       0.68f, 0.56f, 0.44f, 0.45f);
+                       rng_range(0.38f, 0.72f),
+                       rng_range(0.45f, 0.85f), rng_range(1.25f, 2.15f),
+                       0.72f, 0.60f, 0.46f, 0.38f);
     }
 }
 
 static void emit_inferno_explosion_vfx(Vec3 center) {
-    /* Concentric fiery ground shockwaves */
-    spawn_shockwave(center, 0.8f, 17.5f, 2.6f, 0.68f, 1.0f, 0.38f, 0.05f);
-    spawn_shockwave(center, 0.5f, 14.0f, 1.6f, 0.52f, 1.0f, 0.82f, 0.25f);
-    spawn_shockwave(center, 0.3f, 9.5f, 1.1f, 0.38f, 1.0f, 0.96f, 0.72f);
+    /* Blazing central impact mega-starburst */
+    Vec3 core = {center.x, 1.55f, center.z};
+    spawn_particle(PARTICLE_STARBURST, core, (Vec3){0.0f, 0.6f, 0.0f},
+                   0.28f, 2.2f, 5.4f, 1.0f, 0.62f, 0.14f, 1.0f);
 
-    /* Radial fire plumes */
-    for (int i = 0; i < 95; ++i) {
+    /* Sweeping fiery & silver vortex slash arcs */
+    spawn_slash_arc(SLASH_STYLE_FIRE_CORE, center, rng_range(0.0f, COMBAT_TWO_PI),
+                    -COMBAT_PI, COMBAT_PI, 1.8f, 12.5f,
+                    1.55f, 0.35f, -0.25f, 0.50f, 1.0f, 0.42f, 0.06f);
+    spawn_slash_arc(SLASH_STYLE_WHITE_FILAMENT, center, rng_range(0.0f, COMBAT_TWO_PI),
+                    -COMBAT_PI, COMBAT_PI, 8.8f, 13.0f,
+                    1.62f, 0.35f, -0.25f, 0.40f, 1.0f, 0.96f, 0.78f);
+    spawn_slash_arc(SLASH_STYLE_WIND_SHEAR, center, rng_range(0.0f, COMBAT_TWO_PI),
+                    -COMBAT_PI, COMBAT_PI, 5.5f, 14.5f,
+                    1.25f, -0.22f, 0.18f, 0.46f, 0.84f, 0.92f, 1.0f);
+
+    /* Concentric fiery ground shockwaves */
+    spawn_shockwave(center, 0.8f, 17.5f, 2.8f, 0.68f, 1.0f, 0.38f, 0.05f);
+    spawn_shockwave(center, 0.5f, 14.0f, 1.7f, 0.52f, 1.0f, 0.82f, 0.25f);
+    spawn_shockwave(center, 0.3f, 9.5f, 1.2f, 0.38f, 1.0f, 0.96f, 0.72f);
+
+    /* High-velocity incandescent needle spark explosion */
+    for (int i = 0; i < 160; ++i) {
+        float ang = rng_range(0.0f, COMBAT_TWO_PI);
+        float spd = rng_range(12.0f, 34.0f);
+        Vec3 pos = {center.x + cosf(ang) * rng_range(0.3f, 2.2f),
+                    rng_range(0.5f, 2.0f),
+                    center.z + sinf(ang) * rng_range(0.3f, 2.2f)};
+        Vec3 vel = {cosf(ang) * spd, rng_range(1.5f, 18.0f), sinf(ang) * spd};
+        spawn_particle(PARTICLE_SPARK, pos, vel,
+                       rng_range(0.32f, 0.78f),
+                       rng_range(0.11f, 0.22f), 0.02f,
+                       1.0f, rng_range(0.38f, 0.76f), 0.08f, 1.0f);
+    }
+
+    /* Radial soft volumetric fire plumes */
+    for (int i = 0; i < 85; ++i) {
         float ang = rng_range(0.0f, COMBAT_TWO_PI);
         float spd = rng_range(5.0f, 22.0f);
         Vec3 pos = {center.x + cosf(ang) * rng_range(0.2f, 1.8f),
@@ -381,12 +448,12 @@ static void emit_inferno_explosion_vfx(Vec3 center) {
         Vec3 vel = {cosf(ang) * spd, rng_range(2.5f, 13.5f), sinf(ang) * spd};
         spawn_particle(PARTICLE_FIRE_PLUME, pos, vel,
                        rng_range(0.45f, 0.95f),
-                       rng_range(0.65f, 1.35f), rng_range(1.6f, 2.8f),
-                       1.0f, rng_range(0.22f, 0.58f), 0.04f, 0.92f);
+                       rng_range(0.75f, 1.45f), rng_range(1.8f, 3.0f),
+                       1.0f, rng_range(0.22f, 0.56f), 0.04f, 0.85f);
     }
 
-    /* Rising volcanic fire pillar & golden embers */
-    for (int i = 0; i < 120; ++i) {
+    /* Rising volcanic embers & tumbling debris */
+    for (int i = 0; i < 80; ++i) {
         float ang = rng_range(0.0f, COMBAT_TWO_PI);
         float rad = rng_range(0.2f, 4.5f);
         Vec3 pos = {center.x + cosf(ang) * rad,
@@ -397,8 +464,17 @@ static void emit_inferno_explosion_vfx(Vec3 center) {
                     sinf(ang) * rng_range(1.5f, 10.0f)};
         spawn_particle(PARTICLE_EMBER, pos, vel,
                        rng_range(0.55f, 1.25f),
-                       rng_range(0.18f, 0.38f), 0.04f,
-                       1.0f, rng_range(0.55f, 0.92f), 0.15f, 1.0f);
+                       rng_range(0.16f, 0.34f), 0.04f,
+                       1.0f, rng_range(0.50f, 0.88f), 0.12f, 1.0f);
+    }
+    for (int i = 0; i < 32; ++i) {
+        float ang = rng_range(0.0f, COMBAT_TWO_PI);
+        Vec3 pos = {center.x + cosf(ang) * rng_range(0.4f, 3.0f), 0.8f, center.z + sinf(ang) * rng_range(0.4f, 3.0f)};
+        Vec3 vel = {cosf(ang) * rng_range(5.0f, 16.0f), rng_range(9.0f, 20.0f), sinf(ang) * rng_range(5.0f, 16.0f)};
+        spawn_particle(PARTICLE_DEBRIS, pos, vel,
+                       rng_range(0.65f, 1.25f),
+                       rng_range(0.14f, 0.28f), rng_range(0.10f, 0.22f),
+                       0.20f, 0.13f, 0.09f, 0.94f);
     }
 
     /* Dust shock ring */
@@ -507,8 +583,11 @@ static void apply_enemy_hit(GameState *state, int idx, float damage,
         state->player.hp = clampf(state->player.hp + 1.0f, 0.0f, state->player.max_hp);
     }
 
-    Vec3 hit_pos = {e->position.x, e->position.y + 1.15f, e->position.z};
-    emit_hit_sparks(hit_pos, knock_dir, is_inferno ? 7 : 5, is_inferno);
+    Vec3 hit_pos = {e->position.x, e->position.y + 1.20f, e->position.z};
+    /* Compute swing tangent perpendicular to radial knock_dir for Dynasty Warriors spark spray */
+    float tangent_sign = (state->player.action == PLAYER_ATTACK_2) ? -1.0f : 1.0f;
+    Vec3 sweep_tangent = {knock_dir.z * tangent_sign, 0.0f, -knock_dir.x * tangent_sign};
+    emit_hit_sparks(hit_pos, knock_dir, sweep_tangent, is_inferno ? 14 : 15, is_inferno);
 }
 
 static void update_enemies(GameState *state, float dt) {
@@ -813,31 +892,48 @@ static void start_melee_attack(GameState *state, int combo_step) {
         p->action = PLAYER_ATTACK_1;
         p->velocity.x = fx * 9.5f;
         p->velocity.z = fz * 9.5f;
-        spawn_slash_arc(p->position, p->yaw, -1.55f, 1.45f, 1.8f, 5.4f,
-                        1.45f, 0.14f, -0.18f, 0.28f, 1.0f, 0.78f, 0.16f);
-        spawn_slash_arc(p->position, p->yaw, -1.45f, 1.35f, 3.6f, 5.8f,
-                        1.48f, 0.14f, -0.18f, 0.22f, 1.0f, 0.96f, 0.75f);
+        /* Multi-layered fiery halberd arc + white-hot edge + steel-white wind-shear ribbons */
+        spawn_slash_arc(SLASH_STYLE_FIRE_CORE, p->position, p->yaw, -1.65f, 1.55f, 1.8f, 5.5f,
+                        1.42f, 0.22f, -0.18f, 0.30f, 1.0f, 0.56f, 0.10f);
+        spawn_slash_arc(SLASH_STYLE_WHITE_FILAMENT, p->position, p->yaw, -1.58f, 1.50f, 4.1f, 5.75f,
+                        1.45f, 0.22f, -0.18f, 0.24f, 1.0f, 0.97f, 0.82f);
+        spawn_slash_arc(SLASH_STYLE_WIND_SHEAR, p->position, p->yaw, -1.75f, 1.45f, 2.8f, 5.95f,
+                        1.26f, 0.18f, -0.14f, 0.34f, 0.82f, 0.91f, 1.0f);
+        spawn_slash_arc(SLASH_STYLE_WIND_SHEAR, p->position, p->yaw, -1.60f, 1.60f, 3.9f, 6.20f,
+                        1.58f, 0.26f, -0.20f, 0.30f, 0.92f, 0.96f, 1.0f);
+        emit_ground_dust(p->position, 6, 1.3f);
         ui_audio_play_sfx(SFX_SLASH);
     } else if (combo_step == 2) {
         p->action = PLAYER_ATTACK_2;
         p->velocity.x = fx * 11.0f;
         p->velocity.z = fz * 11.0f;
-        spawn_slash_arc(p->position, p->yaw, 1.65f, -1.65f, 1.9f, 6.0f,
-                        1.55f, -0.16f, 0.22f, 0.30f, 1.0f, 0.72f, 0.12f);
-        spawn_slash_arc(p->position, p->yaw, 1.50f, -1.50f, 4.0f, 6.4f,
-                        1.58f, -0.16f, 0.22f, 0.24f, 1.0f, 0.95f, 0.70f);
+        /* Reverse rising diagonal cleave with intense double white-hot edge & silver air-cut */
+        spawn_slash_arc(SLASH_STYLE_FIRE_CORE, p->position, p->yaw, 1.75f, -1.70f, 1.9f, 6.1f,
+                        1.52f, -0.34f, 0.24f, 0.32f, 1.0f, 0.50f, 0.08f);
+        spawn_slash_arc(SLASH_STYLE_WHITE_FILAMENT, p->position, p->yaw, 1.68f, -1.65f, 4.4f, 6.35f,
+                        1.56f, -0.34f, 0.24f, 0.26f, 1.0f, 0.97f, 0.80f);
+        spawn_slash_arc(SLASH_STYLE_WIND_SHEAR, p->position, p->yaw, 1.85f, -1.60f, 3.0f, 6.55f,
+                        1.32f, -0.28f, 0.20f, 0.36f, 0.80f, 0.90f, 1.0f);
+        spawn_slash_arc(SLASH_STYLE_WIND_SHEAR, p->position, p->yaw, 1.65f, -1.78f, 4.2f, 6.80f,
+                        1.70f, -0.38f, 0.28f, 0.32f, 0.94f, 0.97f, 1.0f);
+        emit_ground_dust(p->position, 8, 1.5f);
         ui_audio_play_sfx(SFX_SLASH);
     } else {
         p->action = PLAYER_ATTACK_3;
         p->velocity.x = fx * 13.5f;
         p->velocity.z = fz * 13.5f;
-        /* Full 360-degree Sky Piercer whirlwind cleave */
-        spawn_slash_arc(p->position, p->yaw, -COMBAT_PI, COMBAT_PI, 2.0f, 7.2f,
-                        1.35f, 0.06f, 0.06f, 0.38f, 1.0f, 0.65f, 0.10f);
-        spawn_slash_arc(p->position, p->yaw, -COMBAT_PI, COMBAT_PI, 4.6f, 7.8f,
-                        1.40f, -0.06f, 0.04f, 0.32f, 1.0f, 0.94f, 0.65f);
-        spawn_shockwave(p->position, 1.2f, 7.6f, 1.25f, 0.36f, 1.0f, 0.75f, 0.18f);
-        emit_ground_dust(p->position, 14, 1.8f);
+        /* Full 360-degree Sky Piercer whirlwind cleave with fiery core + silver storm wake */
+        spawn_slash_arc(SLASH_STYLE_FIRE_CORE, p->position, p->yaw, -COMBAT_PI, COMBAT_PI, 2.0f, 7.3f,
+                        1.36f, 0.16f, 0.12f, 0.42f, 1.0f, 0.46f, 0.06f);
+        spawn_slash_arc(SLASH_STYLE_WHITE_FILAMENT, p->position, p->yaw, -COMBAT_PI, COMBAT_PI, 5.2f, 7.65f,
+                        1.40f, 0.16f, 0.12f, 0.34f, 1.0f, 0.98f, 0.84f);
+        spawn_slash_arc(SLASH_STYLE_WIND_SHEAR, p->position, p->yaw, -COMBAT_PI, COMBAT_PI, 3.6f, 8.1f,
+                        1.18f, -0.14f, 0.08f, 0.44f, 0.84f, 0.92f, 1.0f);
+        spawn_slash_arc(SLASH_STYLE_WIND_SHEAR, p->position, p->yaw, -COMBAT_PI, COMBAT_PI, 5.0f, 8.4f,
+                        1.62f, 0.20f, -0.10f, 0.38f, 0.95f, 0.98f, 1.0f);
+        spawn_shockwave(p->position, 1.2f, 7.8f, 1.45f, 0.38f, 1.0f, 0.65f, 0.14f);
+        spawn_shockwave(p->position, 0.8f, 6.2f, 0.85f, 0.28f, 0.88f, 0.94f, 1.0f);
+        emit_ground_dust(p->position, 16, 2.0f);
         ui_audio_play_sfx(SFX_SLASH);
     }
 }
@@ -1230,15 +1326,43 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
         p->position.z += p->velocity.z * sim_dt;
         confine_to_fortress(&p->position, &p->velocity, 0.85f, 0.0f);
 
-        /* Emit golden halberd trail motes along the swing arc */
+        /* Emit razor-sharp tangential halberd sparks & silver wind streaks along swing arc */
         g_ctx.trail_emit_timer -= sim_dt;
-        if (g_ctx.trail_emit_timer <= 0.0f && progress < 0.75f) {
-            g_ctx.trail_emit_timer = 0.018f;
-            float sweep_ang = p->yaw + lerpf(-1.5f, 1.5f, progress) * ((p->action == PLAYER_ATTACK_2) ? -1.0f : 1.0f);
-            float r = (p->action == PLAYER_ATTACK_3) ? 5.6f : 4.2f;
-            Vec3 tpos = {p->position.x + sinf(sweep_ang) * r, 1.45f, p->position.z + cosf(sweep_ang) * r};
-            Vec3 tvel = {rng_range(-1.2f, 1.2f), rng_range(0.6f, 2.2f), rng_range(-1.2f, 1.2f)};
-            spawn_particle(PARTICLE_TRAIL, tpos, tvel, 0.28f, 0.24f, 0.04f, 1.0f, 0.85f, 0.28f, 0.95f);
+        if (g_ctx.trail_emit_timer <= 0.0f && progress < 0.78f) {
+            g_ctx.trail_emit_timer = 0.012f;
+            float dir_sign = (p->action == PLAYER_ATTACK_2) ? -1.0f : 1.0f;
+            float sweep_span = (p->action == PLAYER_ATTACK_3) ? COMBAT_PI : 1.6f;
+            float sweep_ang = p->yaw + lerpf(-sweep_span, sweep_span, progress) * dir_sign;
+            float r = (p->action == PLAYER_ATTACK_3) ? 6.4f : ((p->action == PLAYER_ATTACK_2) ? 5.2f : 4.6f);
+            float tx = cosf(sweep_ang) * dir_sign;
+            float tz = -sinf(sweep_ang) * dir_sign;
+            float blade_y = 1.42f + rng_range(-0.18f, 0.22f);
+
+            /* Blazing tangential molten spark shedding off blade tip */
+            for (int k = 0; k < 2; ++k) {
+                float rr = r * rng_range(0.75f, 1.08f);
+                Vec3 tpos = {p->position.x + sinf(sweep_ang) * rr, blade_y, p->position.z + cosf(sweep_ang) * rr};
+                float spd = rng_range(12.0f, 24.0f);
+                Vec3 tvel = {
+                    tx * spd + sinf(sweep_ang) * rng_range(2.0f, 7.0f),
+                    rng_range(-1.2f, 4.8f),
+                    tz * spd + cosf(sweep_ang) * rng_range(2.0f, 7.0f)
+                };
+                spawn_particle(PARTICLE_SPARK, tpos, tvel,
+                               rng_range(0.14f, 0.30f),
+                               rng_range(0.07f, 0.13f), 0.015f,
+                               1.0f, rng_range(0.55f, 0.85f), 0.12f, 1.0f);
+            }
+
+            /* Crisp silver-white wind-shear speed line */
+            Vec3 wpos = {p->position.x + sinf(sweep_ang) * (r * 0.92f), blade_y - 0.10f,
+                         p->position.z + cosf(sweep_ang) * (r * 0.92f)};
+            float wspd = rng_range(14.0f, 22.0f);
+            Vec3 wvel = {tx * wspd, rng_range(-0.6f, 1.2f), tz * wspd};
+            spawn_particle(PARTICLE_WIND_STREAK, wpos, wvel,
+                           rng_range(0.14f, 0.24f),
+                           rng_range(0.09f, 0.15f), 0.02f,
+                           0.86f, 0.93f, 1.0f, 0.85f);
         }
 
         /* Trigger hit check at peak swing frame */
@@ -1315,7 +1439,20 @@ static void update_vfx(float dt) {
         }
 
         if (p->kind == PARTICLE_SPARK) {
-            p->vel.y += GRAVITY_ACCEL * 0.75f * dt;
+            p->vel.y += GRAVITY_ACCEL * 0.62f * dt;
+            float drag = 1.0f - clampf(1.6f * dt, 0.0f, 0.85f);
+            p->vel.x *= drag;
+            p->vel.z *= drag;
+        } else if (p->kind == PARTICLE_WIND_STREAK) {
+            float drag = 1.0f - clampf(3.2f * dt, 0.0f, 0.9f);
+            p->vel.x *= drag;
+            p->vel.y *= drag;
+            p->vel.z *= drag;
+        } else if (p->kind == PARTICLE_DEBRIS) {
+            p->vel.y += GRAVITY_ACCEL * 0.95f * dt;
+            p->spin += dt * 14.0f;
+        } else if (p->kind == PARTICLE_STARBURST) {
+            p->spin += dt * 4.5f;
         } else if (p->kind == PARTICLE_EMBER) {
             p->vel.y += 1.6f * dt;
             p->vel.x *= (1.0f - clampf(1.2f * dt, 0.0f, 0.9f));
@@ -1334,9 +1471,11 @@ static void update_vfx(float dt) {
         p->pos.y += p->vel.y * dt;
         p->pos.z += p->vel.z * dt;
 
-        if (p->pos.y < 0.04f && p->kind == PARTICLE_SPARK) {
+        if (p->pos.y < 0.04f && (p->kind == PARTICLE_SPARK || p->kind == PARTICLE_DEBRIS)) {
             p->pos.y = 0.04f;
             p->vel.y = -p->vel.y * 0.35f;
+            p->vel.x *= 0.72f;
+            p->vel.z *= 0.72f;
         }
     }
 
@@ -1589,6 +1728,67 @@ static void render_batched_enemies_and_shadows(const GameState *state) {
     }
 }
 
+static void push_soft_radial_fan(int *count, int max_verts,
+                                 Vec3 center, Vec3 right, Vec3 up,
+                                 float radius, int segs,
+                                 float cr, float cg, float cb, float ca,
+                                 float er, float eg, float eb) {
+    for (int s = 0; s < segs; ++s) {
+        float a0 = (COMBAT_TWO_PI * (float)s) / (float)segs;
+        float a1 = (COMBAT_TWO_PI * (float)(s + 1)) / (float)segs;
+        float c0 = cosf(a0) * radius, s0 = sinf(a0) * radius;
+        float c1 = cosf(a1) * radius, s1 = sinf(a1) * radius;
+
+        Vec3 p0 = {center.x + right.x * c0 + up.x * s0,
+                   center.y + right.y * c0 + up.y * s0,
+                   center.z + right.z * c0 + up.z * s0};
+        Vec3 p1 = {center.x + right.x * c1 + up.x * s1,
+                   center.y + right.y * c1 + up.y * s1,
+                   center.z + right.z * c1 + up.z * s1};
+
+        push_vfx_tri(count, max_verts,
+                     center, cr, cg, cb, ca,
+                     p0, er, eg, eb, 0.0f,
+                     p1, er, eg, eb, 0.0f);
+    }
+}
+
+static void push_tapered_diamond_needle(int *count, int max_verts,
+                                        Vec3 center, Vec3 axis, Vec3 side,
+                                        float half_len, float half_w,
+                                        float cr, float cg, float cb, float ca,
+                                        float er, float eg, float eb) {
+    Vec3 tip_f = {center.x + axis.x * (half_len * 0.65f),
+                  center.y + axis.y * (half_len * 0.65f),
+                  center.z + axis.z * (half_len * 0.65f)};
+    Vec3 tip_b = {center.x - axis.x * (half_len * 1.35f),
+                  center.y - axis.y * (half_len * 1.35f),
+                  center.z - axis.z * (half_len * 1.35f)};
+    Vec3 left  = {center.x - side.x * half_w,
+                  center.y - side.y * half_w,
+                  center.z - side.z * half_w};
+    Vec3 right = {center.x + side.x * half_w,
+                  center.y + side.y * half_w,
+                  center.z + side.z * half_w};
+
+    push_vfx_tri(count, max_verts,
+                 center, cr, cg, cb, ca,
+                 right, er, eg, eb, 0.0f,
+                 tip_f, cr, cg, cb, 0.0f);
+    push_vfx_tri(count, max_verts,
+                 center, cr, cg, cb, ca,
+                 tip_f, cr, cg, cb, 0.0f,
+                 left, er, eg, eb, 0.0f);
+    push_vfx_tri(count, max_verts,
+                 center, cr, cg, cb, ca,
+                 left, er, eg, eb, 0.0f,
+                 tip_b, er, eg, eb, 0.0f);
+    push_vfx_tri(count, max_verts,
+                 center, cr, cg, cb, ca,
+                 tip_b, er, eg, eb, 0.0f,
+                 right, er, eg, eb, 0.0f);
+}
+
 static void render_batched_vfx(const GameState *state) {
     /* Camera billboard basis vectors */
     Vec3 to_cam = {
@@ -1606,32 +1806,43 @@ static void render_batched_vfx(const GameState *state) {
     glEnable(GL_BLEND);
     glDepthMask(GL_FALSE);
 
-    /* Pass 1: Alpha-blended battlefield dust particles */
+    /* Pass 1: Alpha-blended soft radial dust clouds & tumbling dark debris shards */
     int vfx_count = 0;
     for (int i = 0; i < MAX_PARTICLES; ++i) {
         const Particle *p = &g_ctx.particles[i];
-        if (!p->active || p->kind != PARTICLE_DUST) continue;
+        if (!p->active) continue;
 
-        float t = clampf(p->age / p->lifetime, 0.0f, 1.0f);
-        float sz = lerpf(p->size_start, p->size_end, t);
-        float al = p->a * (1.0f - t);
-
-        Vec3 rx = {cam_right.x * sz, cam_right.y * sz, cam_right.z * sz};
-        Vec3 uy = {cam_up.x * sz, cam_up.y * sz, cam_up.z * sz};
-
-        Vec3 p0 = {p->pos.x - rx.x - uy.x, p->pos.y - rx.y - uy.y, p->pos.z - rx.z - uy.z};
-        Vec3 p1 = {p->pos.x + rx.x - uy.x, p->pos.y + rx.y - uy.y, p->pos.z + rx.z - uy.z};
-        Vec3 p2 = {p->pos.x + rx.x + uy.x, p->pos.y + rx.y + uy.y, p->pos.z + rx.z + uy.z};
-        Vec3 p3 = {p->pos.x - rx.x + uy.x, p->pos.y - rx.y + uy.y, p->pos.z - rx.z + uy.z};
-
-        push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                     p0, p->r, p->g, p->b, al,
-                     p1, p->r, p->g, p->b, al,
-                     p2, p->r, p->g, p->b, al);
-        push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                     p0, p->r, p->g, p->b, al,
-                     p2, p->r, p->g, p->b, al,
-                     p3, p->r, p->g, p->b, al);
+        if (p->kind == PARTICLE_DUST) {
+            float t = clampf(p->age / p->lifetime, 0.0f, 1.0f);
+            float sz = lerpf(p->size_start, p->size_end, t);
+            float al = p->a * (1.0f - t) * (1.0f - t);
+            push_soft_radial_fan(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                 p->pos, cam_right, cam_up, sz, 6,
+                                 p->r, p->g, p->b, al,
+                                 p->r * 0.85f, p->g * 0.85f, p->b * 0.85f);
+        } else if (p->kind == PARTICLE_DEBRIS) {
+            float t = clampf(p->age / p->lifetime, 0.0f, 1.0f);
+            float sz = lerpf(p->size_start, p->size_end, t);
+            float al = p->a * (1.0f - t * t);
+            float cs = cosf(p->spin), sn = sinf(p->spin);
+            Vec3 r0 = {cam_right.x * cs + cam_up.x * sn,
+                       cam_right.y * cs + cam_up.y * sn,
+                       cam_right.z * cs + cam_up.z * sn};
+            Vec3 u0 = {-cam_right.x * sn + cam_up.x * cs,
+                       -cam_right.y * sn + cam_up.y * cs,
+                       -cam_right.z * sn + cam_up.z * cs};
+            Vec3 a = {p->pos.x - r0.x * sz, p->pos.y - r0.y * sz, p->pos.z - r0.z * sz};
+            Vec3 b = {p->pos.x + r0.x * sz * 1.15f + u0.x * sz * 0.45f,
+                      p->pos.y + r0.y * sz * 1.15f + u0.y * sz * 0.45f,
+                      p->pos.z + r0.z * sz * 1.15f + u0.z * sz * 0.45f};
+            Vec3 c = {p->pos.x - r0.x * sz * 0.25f + u0.x * sz * 0.85f,
+                      p->pos.y - r0.y * sz * 0.25f + u0.y * sz * 0.85f,
+                      p->pos.z - r0.z * sz * 0.25f + u0.z * sz * 0.85f};
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         a, p->r, p->g, p->b, al,
+                         b, p->r * 1.4f, p->g * 1.3f, p->b * 1.2f, al,
+                         c, p->r * 0.7f, p->g * 0.7f, p->b * 0.7f, al);
+        }
     }
 
     if (vfx_count > 0) {
@@ -1645,53 +1856,101 @@ static void render_batched_vfx(const GameState *state) {
         glDisableClientState(GL_VERTEX_ARRAY);
     }
 
-    /* Pass 2: Additive golden slash arcs, ground shockwaves, sparks & Inferno fire */
+    /* Pass 2: Additive volumetric weapon slash ribbons, wind-shear, starbursts & needle sparks */
     vfx_count = 0;
 
-    /* 2a. Golden halberd slash arcs */
+    /* 2a. Multi-layered calligraphic tapered weapon slash arcs & steel-white wind-shear */
     for (int i = 0; i < MAX_SLASH_ARCS; ++i) {
         const SlashArc *s = &g_ctx.slash_arcs[i];
         if (!s->active) continue;
 
         float t = clampf(s->age / s->lifetime, 0.0f, 1.0f);
-        float fade = (1.0f - t) * (1.0f - t);
-        float sweep_head = clampf(t * 2.2f, 0.0f, 1.0f);
-        const int segs = 20;
+        float fade = (1.0f - t) * (1.0f - 0.55f * t);
+        float sweep_head = clampf(t * 2.5f, 0.0f, 1.0f);
+        float sweep_tail = clampf((t - 0.14f) * 1.15f, 0.0f, 0.88f);
+        if (sweep_head <= sweep_tail + 0.02f) continue;
 
-        for (int seg = 0; seg < segs; ++seg) {
-            float u0 = ((float)seg / (float)segs) * sweep_head;
-            float u1 = ((float)(seg + 1) / (float)segs) * sweep_head;
-            float a0 = s->yaw + lerpf(s->start_angle, s->end_angle, u0);
-            float a1 = s->yaw + lerpf(s->start_angle, s->end_angle, u1);
+        const int segs = 32;
+        int passes = (s->style == SLASH_STYLE_WHITE_FILAMENT) ? 2 : 1;
 
-            float tail0 = clampf(u0 / (sweep_head + 1e-4f), 0.0f, 1.0f);
-            float tail1 = clampf(u1 / (sweep_head + 1e-4f), 0.0f, 1.0f);
+        for (int pass = 0; pass < passes; ++pass) {
+            for (int seg = 0; seg < segs; ++seg) {
+                float f0 = (float)seg / (float)segs;
+                float f1 = (float)(seg + 1) / (float)segs;
+                float u0 = lerpf(sweep_tail, sweep_head, f0);
+                float u1 = lerpf(sweep_tail, sweep_head, f1);
 
-            float h0 = s->height + sinf(a0 - s->yaw) * s->tilt_x + cosf(a0 - s->yaw) * s->tilt_z;
-            float h1 = s->height + sinf(a1 - s->yaw) * s->tilt_x + cosf(a1 - s->yaw) * s->tilt_z;
+                float a0 = s->yaw + lerpf(s->start_angle, s->end_angle, u0);
+                float a1 = s->yaw + lerpf(s->start_angle, s->end_angle, u1);
 
-            Vec3 in0  = {s->origin.x + sinf(a0) * s->inner_radius, h0, s->origin.z + cosf(a0) * s->inner_radius};
-            Vec3 out0 = {s->origin.x + sinf(a0) * s->outer_radius, h0, s->origin.z + cosf(a0) * s->outer_radius};
-            Vec3 in1  = {s->origin.x + sinf(a1) * s->inner_radius, h1, s->origin.z + cosf(a1) * s->inner_radius};
-            Vec3 out1 = {s->origin.x + sinf(a1) * s->outer_radius, h1, s->origin.z + cosf(a1) * s->outer_radius};
+                /* Calligraphic crescent width taper: sharp pointed tail & razor leading tip */
+                float env0 = powf(sinf(f0 * COMBAT_PI), 0.65f) * (0.28f + 0.72f * f0);
+                float env1 = powf(sinf(f1 * COMBAT_PI), 0.65f) * (0.28f + 0.72f * f1);
 
-            float alpha_in0 = 0.08f * fade * tail0;
-            float alpha_in1 = 0.08f * fade * tail1;
-            float alpha_out0 = 0.95f * fade * tail0;
-            float alpha_out1 = 0.95f * fade * tail1;
+                float base_span = s->outer_radius - s->inner_radius;
+                float rip0 = 1.0f + 0.08f * sinf(u0 * 16.0f + s->age * 24.0f);
+                float rip1 = 1.0f + 0.08f * sinf(u1 * 16.0f + s->age * 24.0f);
 
-            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                         in0, s->r, s->g * 0.65f, s->b * 0.4f, alpha_in0,
-                         out0, s->r, s->g, s->b, alpha_out0,
-                         out1, s->r, s->g, s->b, alpha_out1);
-            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                         in0, s->r, s->g * 0.65f, s->b * 0.4f, alpha_in0,
-                         out1, s->r, s->g, s->b, alpha_out1,
-                         in1, s->r, s->g * 0.65f, s->b * 0.4f, alpha_in1);
+                float out_r0 = s->outer_radius * (0.94f + 0.06f * f0);
+                float out_r1 = s->outer_radius * (0.94f + 0.06f * f1);
+                float in_r0 = out_r0 - base_span * env0 * rip0;
+                float in_r1 = out_r1 - base_span * env1 * rip1;
+
+                /* Ridge sits near outer cutting edge for sharp blade highlight */
+                float ridge_bias = (s->style == SLASH_STYLE_WIND_SHEAR) ? 0.68f : 0.78f;
+                float mid_r0 = lerpf(in_r0, out_r0, ridge_bias);
+                float mid_r1 = lerpf(in_r1, out_r1, ridge_bias);
+
+                float h0 = s->height + sinf(a0 - s->yaw) * s->tilt_x + cosf(a0 - s->yaw) * s->tilt_z;
+                float h1 = s->height + sinf(a1 - s->yaw) * s->tilt_x + cosf(a1 - s->yaw) * s->tilt_z;
+
+                Vec3 in0  = {s->origin.x + sinf(a0) * in_r0,  h0, s->origin.z + cosf(a0) * in_r0};
+                Vec3 mid0 = {s->origin.x + sinf(a0) * mid_r0, h0, s->origin.z + cosf(a0) * mid_r0};
+                Vec3 out0 = {s->origin.x + sinf(a0) * out_r0, h0, s->origin.z + cosf(a0) * out_r0};
+
+                Vec3 in1  = {s->origin.x + sinf(a1) * in_r1,  h1, s->origin.z + cosf(a1) * in_r1};
+                Vec3 mid1 = {s->origin.x + sinf(a1) * mid_r1, h1, s->origin.z + cosf(a1) * mid_r1};
+                Vec3 out1 = {s->origin.x + sinf(a1) * out_r1, h1, s->origin.z + cosf(a1) * out_r1};
+
+                float peak = (s->style == SLASH_STYLE_WIND_SHEAR) ? 0.56f :
+                             ((s->style == SLASH_STYLE_WHITE_FILAMENT) ? 0.98f : 0.88f);
+                float a_mid0 = peak * fade * env0;
+                float a_mid1 = peak * fade * env1;
+
+                /* Soft fiery outer glow tint vs incandescent ridge core */
+                float mr = s->r, mg = s->g, mb = s->b;
+                float er = s->r, eg = s->g * 0.42f, eb = s->b * 0.18f;
+                if (s->style == SLASH_STYLE_FIRE_CORE) {
+                    mr = 1.0f; mg = 0.86f; mb = 0.45f;
+                    er = 1.0f; eg = 0.28f; eb = 0.03f;
+                } else if (s->style == SLASH_STYLE_WIND_SHEAR) {
+                    er = 0.52f; eg = 0.72f; eb = 0.96f;
+                }
+
+                /* Inner strip: inner_edge (alpha=0) -> bright ridge */
+                push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                             in0,  er, eg, eb, 0.0f,
+                             mid0, mr, mg, mb, a_mid0,
+                             mid1, mr, mg, mb, a_mid1);
+                push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                             in0,  er, eg, eb, 0.0f,
+                             mid1, mr, mg, mb, a_mid1,
+                             in1,  er, eg, eb, 0.0f);
+
+                /* Outer strip: bright ridge -> outer_edge (alpha=0) */
+                push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                             mid0, mr, mg, mb, a_mid0,
+                             out0, er, eg, eb, 0.0f,
+                             out1, er, eg, eb, 0.0f);
+                push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                             mid0, mr, mg, mb, a_mid0,
+                             out1, er, eg, eb, 0.0f,
+                             mid1, mr, mg, mb, a_mid1);
+            }
         }
     }
 
-    /* 2b. Expanding ground shockwave rings */
+    /* 2b. Expanding ground shockwave rings (soft 2-strip volumetric rings) */
     for (int i = 0; i < MAX_SHOCKWAVES; ++i) {
         const Shockwave *w = &g_ctx.shockwaves[i];
         if (!w->active) continue;
@@ -1701,63 +1960,133 @@ static void render_batched_vfx(const GameState *state) {
         float outer_r = lerpf(w->start_radius, w->end_radius, ease);
         float inner_r = outer_r - w->ring_width * (1.0f - 0.35f * t);
         if (inner_r < 0.05f) inner_r = 0.05f;
-        float alpha = (1.0f - t) * 0.90f;
-        const int segs = 28;
+        float mid_r = lerpf(inner_r, outer_r, 0.76f);
+        float alpha = (1.0f - t) * (1.0f - t) * 0.92f;
+        const int segs = 32;
 
         for (int seg = 0; seg < segs; ++seg) {
             float a0 = (COMBAT_TWO_PI * (float)seg) / (float)segs;
             float a1 = (COMBAT_TWO_PI * (float)(seg + 1)) / (float)segs;
 
-            Vec3 in0  = {w->origin.x + cosf(a0) * inner_r, 0.10f, w->origin.z + sinf(a0) * inner_r};
-            Vec3 out0 = {w->origin.x + cosf(a0) * outer_r, 0.14f, w->origin.z + sinf(a0) * outer_r};
-            Vec3 in1  = {w->origin.x + cosf(a1) * inner_r, 0.10f, w->origin.z + sinf(a1) * inner_r};
-            Vec3 out1 = {w->origin.x + cosf(a1) * outer_r, 0.14f, w->origin.z + sinf(a1) * outer_r};
+            Vec3 in0  = {w->origin.x + cosf(a0) * inner_r, 0.09f, w->origin.z + sinf(a0) * inner_r};
+            Vec3 mid0 = {w->origin.x + cosf(a0) * mid_r,   0.14f, w->origin.z + sinf(a0) * mid_r};
+            Vec3 out0 = {w->origin.x + cosf(a0) * outer_r, 0.11f, w->origin.z + sinf(a0) * outer_r};
+            Vec3 in1  = {w->origin.x + cosf(a1) * inner_r, 0.09f, w->origin.z + sinf(a1) * inner_r};
+            Vec3 mid1 = {w->origin.x + cosf(a1) * mid_r,   0.14f, w->origin.z + sinf(a1) * mid_r};
+            Vec3 out1 = {w->origin.x + cosf(a1) * outer_r, 0.11f, w->origin.z + sinf(a1) * outer_r};
 
             push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                         in0, w->r, w->g, w->b, 0.0f,
-                         out0, w->r, w->g, w->b, alpha,
-                         out1, w->r, w->g, w->b, alpha);
+                         in0, w->r, w->g * 0.5f, w->b * 0.3f, 0.0f,
+                         mid0, w->r, w->g, w->b, alpha,
+                         mid1, w->r, w->g, w->b, alpha);
             push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                         in0, w->r, w->g, w->b, 0.0f,
-                         out1, w->r, w->g, w->b, alpha,
-                         in1, w->r, w->g, w->b, 0.0f);
+                         in0, w->r, w->g * 0.5f, w->b * 0.3f, 0.0f,
+                         mid1, w->r, w->g, w->b, alpha,
+                         in1, w->r, w->g * 0.5f, w->b * 0.3f, 0.0f);
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         mid0, w->r, w->g, w->b, alpha,
+                         out0, w->r, w->g, w->b, 0.0f,
+                         out1, w->r, w->g, w->b, 0.0f);
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         mid0, w->r, w->g, w->b, alpha,
+                         out1, w->r, w->g, w->b, 0.0f,
+                         mid1, w->r, w->g, w->b, alpha);
         }
     }
 
-    /* 2c. Additive sparks, embers, fire plumes & weapon trails */
+    /* 2c. Additive diamond needle sparks, 8-ray impact starbursts, silver wind streaks & fire */
     for (int i = 0; i < MAX_PARTICLES; ++i) {
         const Particle *p = &g_ctx.particles[i];
-        if (!p->active || p->kind == PARTICLE_DUST) continue;
+        if (!p->active || p->kind == PARTICLE_DUST || p->kind == PARTICLE_DEBRIS) continue;
 
         float t = clampf(p->age / p->lifetime, 0.0f, 1.0f);
         float sz = lerpf(p->size_start, p->size_end, t);
-        float al = p->a * (1.0f - t);
+        float al = p->a * (1.0f - t * t);
 
-        Vec3 rx, uy;
-        if (p->kind == PARTICLE_SPARK) {
-            /* Velocity-stretched spark streak */
-            Vec3 vdir = vec3_normalize(p->vel);
+        if (p->kind == PARTICLE_SPARK || p->kind == PARTICLE_TRAIL) {
+            /* Razor-sharp velocity-stretched dual-layer diamond needle (fiery halo + white-hot core) */
+            float spd = sqrtf(p->vel.x * p->vel.x + p->vel.y * p->vel.y + p->vel.z * p->vel.z);
+            Vec3 vdir = (spd > 1e-3f)
+                ? (Vec3){p->vel.x / spd, p->vel.y / spd, p->vel.z / spd}
+                : cam_up;
             Vec3 side = vec3_normalize(vec3_cross(cam_fwd, vdir));
-            rx = (Vec3){side.x * sz * 0.45f, side.y * sz * 0.45f, side.z * sz * 0.45f};
-            uy = (Vec3){vdir.x * sz * 2.4f, vdir.y * sz * 2.4f, vdir.z * sz * 2.4f};
+            float half_len = clampf(spd * 0.075f, sz * 4.2f, sz * 15.0f);
+
+            /* Outer fiery orange-red glow needle */
+            push_tapered_diamond_needle(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                        p->pos, vdir, side,
+                                        half_len * 1.12f, sz * 0.92f,
+                                        1.0f, p->g * 0.65f, 0.05f, al * 0.88f,
+                                        1.0f, 0.22f, 0.02f);
+            /* Inner incandescent white-gold razor core (triggers HDR bloom) */
+            push_tapered_diamond_needle(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                        p->pos, vdir, side,
+                                        half_len * 0.86f, sz * 0.30f,
+                                        1.0f, 0.98f, 0.86f, al,
+                                        1.0f, 0.72f, 0.16f);
+        } else if (p->kind == PARTICLE_WIND_STREAK) {
+            /* Sleek steel-white air-shear needle */
+            float spd = sqrtf(p->vel.x * p->vel.x + p->vel.y * p->vel.y + p->vel.z * p->vel.z);
+            Vec3 vdir = (spd > 1e-3f)
+                ? (Vec3){p->vel.x / spd, p->vel.y / spd, p->vel.z / spd}
+                : cam_right;
+            Vec3 side = vec3_normalize(vec3_cross(cam_fwd, vdir));
+            float half_len = clampf(spd * 0.095f, sz * 6.0f, sz * 18.0f);
+
+            push_tapered_diamond_needle(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                        p->pos, vdir, side,
+                                        half_len, sz * 0.65f,
+                                        p->r, p->g, p->b, al * 0.72f,
+                                        0.55f, 0.75f, 1.0f);
+        } else if (p->kind == PARTICLE_STARBURST) {
+            /* Blazing 8-ray weapon clash starburst + incandescent white-hot core */
+            float flash_al = (1.0f - t) * (1.0f - t);
+            push_soft_radial_fan(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                 p->pos, cam_right, cam_up, sz * 0.85f, 8,
+                                 1.0f, p->g * 0.75f, 0.12f, flash_al * 0.90f,
+                                 1.0f, 0.24f, 0.02f);
+            push_soft_radial_fan(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                 p->pos, cam_right, cam_up, sz * 0.42f, 8,
+                                 1.0f, 0.99f, 0.92f, flash_al,
+                                 1.0f, 0.80f, 0.30f);
+
+            for (int ray = 0; ray < 4; ++ray) {
+                float ang = p->spin + (COMBAT_PI * (float)ray) * 0.25f;
+                float cs = cosf(ang), sn = sinf(ang);
+                Vec3 axis = {cam_right.x * cs + cam_up.x * sn,
+                             cam_right.y * cs + cam_up.y * sn,
+                             cam_right.z * cs + cam_up.z * sn};
+                Vec3 side = {-cam_right.x * sn + cam_up.x * cs,
+                             -cam_right.y * sn + cam_up.y * cs,
+                             -cam_right.z * sn + cam_up.z * cs};
+                float rlen = sz * ((ray & 1) ? 1.35f : 1.95f);
+                push_tapered_diamond_needle(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                            p->pos, axis, side,
+                                            rlen, sz * 0.14f,
+                                            1.0f, 0.98f, 0.86f, flash_al,
+                                            1.0f, 0.35f, 0.04f);
+            }
+        } else if (p->kind == PARTICLE_FIRE_PLUME) {
+            /* Volumetric soft radial fire glow (outer crimson-orange + inner bright gold) */
+            push_soft_radial_fan(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                 p->pos, cam_right, cam_up, sz, 6,
+                                 p->r, p->g, p->b, al * 0.78f,
+                                 1.0f, 0.16f, 0.02f);
+            push_soft_radial_fan(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                 p->pos, cam_right, cam_up, sz * 0.45f, 6,
+                                 1.0f, 0.92f, 0.62f, al * 0.72f,
+                                 1.0f, 0.48f, 0.08f);
         } else {
-            rx = (Vec3){cam_right.x * sz, cam_right.y * sz, cam_right.z * sz};
-            uy = (Vec3){cam_up.x * sz, cam_up.y * sz, cam_up.z * sz};
+            /* PARTICLE_EMBER: soft glowing molten ember with hot core */
+            push_soft_radial_fan(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                 p->pos, cam_right, cam_up, sz * 1.1f, 6,
+                                 p->r, p->g, p->b, al * 0.9f,
+                                 1.0f, 0.20f, 0.02f);
+            push_soft_radial_fan(&vfx_count, MAX_VFX_BATCH_VERTS,
+                                 p->pos, cam_right, cam_up, sz * 0.45f, 6,
+                                 1.0f, 0.96f, 0.78f, al,
+                                 1.0f, 0.65f, 0.15f);
         }
-
-        Vec3 p0 = {p->pos.x - rx.x - uy.x, p->pos.y - rx.y - uy.y, p->pos.z - rx.z - uy.z};
-        Vec3 p1 = {p->pos.x + rx.x - uy.x, p->pos.y + rx.y - uy.y, p->pos.z + rx.z - uy.z};
-        Vec3 p2 = {p->pos.x + rx.x + uy.x, p->pos.y + rx.y + uy.y, p->pos.z + rx.z + uy.z};
-        Vec3 p3 = {p->pos.x - rx.x + uy.x, p->pos.y - rx.y + uy.y, p->pos.z - rx.z + uy.z};
-
-        push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                     p0, p->r, p->g, p->b, al,
-                     p1, p->r, p->g, p->b, al,
-                     p2, p->r, p->g, p->b, al);
-        push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                     p0, p->r, p->g, p->b, al,
-                     p2, p->r, p->g, p->b, al,
-                     p3, p->r, p->g, p->b, al);
     }
 
     if (vfx_count > 0) {
