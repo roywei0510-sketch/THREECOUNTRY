@@ -1,5 +1,5 @@
 /*
- * 赤霞關・破城之戰 — 繁體中文戰場 HUD 與程式化音效模組 (src/ui_audio.c)
+ * 虎牢關・無雙呂布 — 繁體中文戰場 HUD 與程式化音效模組 (src/ui_audio.c)
  *
  * 負責範圍：
  * 1. 程式化數學合成 5 種戰場 PCM 音效（無外部 .wav / .mp3 依賴）
@@ -570,7 +570,7 @@ static void shutdown_audio_mixer(void) {
  * ========================================================================= */
 
 typedef enum {
-    HUD_TEX_TITLE = 0,       /* 赤霞關・破城之戰 */
+    HUD_TEX_TITLE = 0,       /* 虎牢關・無雙呂布 */
     HUD_TEX_LUBU_HP,         /* 呂布・生命 */
     HUD_TEX_ULT_LABEL,       /* 無雙／炎爆 */
     HUD_TEX_ULT_READY,       /* 炎爆就緒 */
@@ -580,9 +580,9 @@ typedef enum {
     HUD_TEX_KILLS_LABEL,     /* 擊破 */
     HUD_TEX_SLASH_SEP,       /* / */
     HUD_TEX_VICTORY_TITLE,   /* 破城大捷 */
-    HUD_TEX_VICTORY_SUB,     /* 赤霞關攻破・鬼神無雙 */
+    HUD_TEX_VICTORY_SUB,     /* 虎牢關攻破・鬼神無雙 */
     HUD_TEX_DEFEAT_TITLE,    /* 力竭陣亡 */
-    HUD_TEX_DEFEAT_SUB,      /* 呂布戰死赤霞關 */
+    HUD_TEX_DEFEAT_SUB,      /* 呂布戰死虎牢關 */
     HUD_TEX_MAX_COMBO_LABEL, /* 最高連擊 */
     HUD_TEX_BTN_RESTART,     /* 重新開始 */
     HUD_TEX_BTN_QUIT,        /* 離開遊戲 */
@@ -892,7 +892,7 @@ static void init_hud_textures(void) {
     }
 
     /* 使用標準 UTF-16 編碼常數，避免任何原始碼編碼頁造成繁體中文亂碼 */
-    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_TITLE],       hdc, L"\x8D64\x971E\x95DC\x30FB\x7834\x57CE\x4E4B\x6230", 44, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_TITLE],       hdc, L"\x864E\x7262\x95DC\x30FB\x7121\x96D9\x5442\x5E03", 44, FW_HEAVY, 3, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_LUBU_HP],     hdc, L"\x5442\x5E03\x30FB\x751F\x547D", 23, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_ULT_LABEL],   hdc, L"\x7121\x96D9\xFF0F\x708E\x7206", 23, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_ULT_READY],   hdc, L"\x708E\x7206\x5C31\x7DD2", 21, FW_HEAVY, 2, true);
@@ -902,9 +902,9 @@ static void init_hud_textures(void) {
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_KILLS_LABEL],     hdc, L"\x64CA\x7834", 21, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_SLASH_SEP],       hdc, L"/", 24, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_VICTORY_TITLE],   hdc, L"\x7834\x57CE\x5927\x6377", 96, FW_HEAVY, 4, true);
-    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_VICTORY_SUB],     hdc, L"\x8D64\x971E\x95DC\x653B\x7834\x30FB\x9B3C\x795E\x7121\x96D9", 34, FW_BOLD, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_VICTORY_SUB],     hdc, L"\x864E\x7262\x95DC\x653B\x7834\x30FB\x9B3C\x795E\x7121\x96D9", 34, FW_BOLD, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_TITLE],    hdc, L"\x529B\x7AED\x9663\x4EA1", 96, FW_HEAVY, 4, true);
-    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_SUB],      hdc, L"\x5442\x5E03\x6230\x6B7B\x8D64\x971E\x95DC", 34, FW_BOLD, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_SUB],      hdc, L"\x5442\x5E03\x6230\x6B7B\x864E\x7262\x95DC", 34, FW_BOLD, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MAX_COMBO_LABEL], hdc, L"\x6700\x9AD8\x9023\x64CA", 28, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_RESTART],     hdc, L"\x91CD\x65B0\x958B\x59CB", 32, FW_HEAVY, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_QUIT],        hdc, L"\x96E2\x958B\x904A\x6232", 32, FW_HEAVY, 2, true);
@@ -1177,7 +1177,7 @@ static void render_top_left_panel(const GameState *state) {
                      0.92f, 0.65f, 0.20f, 0.85f);
     draw_gold_corner_frame(px, py, pw, ph, cut, 1.0f);
 
-    /* 2. 左上角遊戲標題「赤霞關・破城之戰」與赤金菱形印記 */
+    /* 2. 左上角遊戲標題「虎牢關・無雙呂布」與赤金菱形印記 */
     glDisable(GL_TEXTURE_2D);
     glColor4f(0.82f, 0.14f, 0.10f, 0.95f);
     glBegin(GL_POLYGON);

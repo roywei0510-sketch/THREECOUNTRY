@@ -193,7 +193,7 @@ int engine_init(GameState *state, int width, int height) {
     engine_input_init();
 
     if (engine_gl_create_window_and_context(
-            L"\x8D64\x971E\x95DC\x30FB\x7834\x57CE\x4E4B\x6230",
+            L"\x864E\x7262\x95DC\x30FB\x7121\x96D9\x5442\x5E03",
             width, height, engine_wnd_proc,
             &s_plat.hwnd, &s_plat.hdc, &s_plat.hglrc) != 0) {
         return -1;
