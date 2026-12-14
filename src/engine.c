@@ -25,6 +25,8 @@ typedef struct {
 } EnginePlatform;
 
 static EnginePlatform s_plat;
+bool bomb_key_pressed(void);
+void guarantee_next_bomb(void);
 
 /* 結局鏡頭使用未縮放的秒數，播放完才交給結算介面。 */
 bool scene_fortress_render_ending(const PlayerState *player, float seconds);
@@ -246,6 +248,7 @@ void engine_run(GameState *state) {
 
         engine_input_poll_async(s_plat.hwnd, s_plat.win_width, s_plat.win_height);
 
+        if (!battle_ended(state) && bomb_key_pressed()) guarantee_next_bomb();
         if (!battle_ended(state) && engine_input_was_toggle_mode_pressed()) {
             state->mode = (state->mode == GAME_MODE_MANUAL) ? GAME_MODE_AUTO_DEMO : GAME_MODE_MANUAL;
         }

@@ -128,7 +128,16 @@ typedef struct {
 } VfxBatchVertex;
 
 typedef struct {
+    Vec3 base;
+    float age;
+} Bomb;
+static const float bomb_radius = 4.0f, bomb_delay = 1.2f;
+
+typedef struct {
     bool initialized;
+    bool guarantee_bomb;
+    Bomb bombs[STAGE_CLEAR_KILL_GOAL + MAX_ENEMIES];
+    int bomb_count;
     uint32_t rng_state;
 
     /* Enemy auxiliary pool (1:1 with GameState->enemies) */
@@ -584,6 +593,18 @@ static void rebuild_spatial_grid(const GameState *state) {
 /* Hit Application & Enemy State Machine                                      */
 /* -------------------------------------------------------------------------- */
 
+void guarantee_next_bomb(void) {
+    g_ctx.guarantee_bomb = true;
+}
+
+static void roll_bomb(Vec3 pos) {
+    if (!g_ctx.guarantee_bomb && rng_float01() >= .03f) return;
+    g_ctx.guarantee_bomb = false;
+    pos.y = .08f;
+    g_ctx.bombs[g_ctx.bomb_count++] = (Bomb){pos, 0};
+    spawn_shockwave(pos, .3f, bomb_radius, .15f, bomb_delay, 1, .19f, .02f);
+}
+
 static void apply_enemy_hit(GameState *state, int idx, float damage,
                             Vec3 knock_dir, float horiz_impulse, float up_impulse,
                             bool is_inferno) {
@@ -619,6 +640,7 @@ static void apply_enemy_hit(GameState *state, int idx, float damage,
     if (e->hp <= 0.0f && !aux->kill_counted) {
         aux->kill_counted = true;
         state->combat.kill_count += 1u;
+        roll_bomb(e->position);
         state->player.hp = clampf(state->player.hp + 1.0f, 0.0f, state->player.max_hp);
     }
 
@@ -627,6 +649,31 @@ static void apply_enemy_hit(GameState *state, int idx, float damage,
     float tangent_sign = (state->player.action == PLAYER_ATTACK_2) ? -1.0f : 1.0f;
     Vec3 sweep_tangent = {knock_dir.z * tangent_sign, 0.0f, -knock_dir.x * tangent_sign};
     emit_hit_sparks(hit_pos, knock_dir, sweep_tangent, is_inferno ? 14 : 15, is_inferno);
+}
+
+static void update_bombs(GameState *state, float dt) {
+    /* 反向移除已爆炸的項目，新掉落的炸彈從下一幀起算。 */
+    for (int b = g_ctx.bomb_count - 1; b >= 0; --b) {
+        Bomb *bomb = &g_ctx.bombs[b];
+        bomb->age += dt;
+        if (bomb->age < bomb_delay) continue;
+        Vec3 c = bomb->base;
+        *bomb = g_ctx.bombs[--g_ctx.bomb_count];
+        spawn_shockwave(c, .25f, bomb_radius, .7f, .32f, 1, .45f, .04f);
+        emit_ground_dust(c, 14, 1.6f);
+        spawn_particle(PARTICLE_STARBURST, (Vec3){c.x,.85f,c.z}, (Vec3){0,1,0},
+                       .32f, 1.6f, 3.8f, 1, .48f, .06f, 1);
+        ui_audio_play_sfx(SFX_EXPLOSION);
+        for (int i = 0; i < MAX_ENEMIES; ++i) {
+            EnemyState *e = &state->enemies[i];
+            if (e->state == ENEMY_INACTIVE || e->state == ENEMY_DEAD || e->hp <= 0) continue;
+            float dx = e->position.x - c.x, dz = e->position.z - c.z;
+            float d = vec3_len_xz(dx, dz);
+            if (d > bomb_radius) continue;
+            Vec3 dir = d > .001f ? (Vec3){dx/d,0,dz/d} : (Vec3){0,0,1};
+            apply_enemy_hit(state, i, e->hp, dir, 11, 8, true);
+        }
+    }
 }
 
 static void update_enemies(GameState *state, float dt) {
@@ -2568,6 +2615,32 @@ static void render_batched_vfx(const GameState *state) {
 
     /* Pass 1: Alpha-blended soft radial dust clouds & tumbling dark debris shards */
     int vfx_count = 0;
+    for (int i = 0; i < g_ctx.bomb_count; ++i) {
+        Bomb bomb = g_ctx.bombs[i];
+        float t = bomb.age / bomb_delay;
+        float pulse = .5f + .5f * sinf(16*t + 25*t*t);
+        Vec3 c = bomb.base;
+        c.y += .36f + 1.15f * fmaxf(0, 1 - 12*t*t);
+        Vec3 prev = c;
+        for (int j = 0; j <= 24; ++j) {
+            float a = COMBAT_TWO_PI*j/24;
+            float x = .36f*cosf(a), y = .36f*sinf(a);
+            Vec3 next = {c.x + cam_right.x*x + cam_up.x*y,
+                         c.y + cam_right.y*x + cam_up.y*y,
+                         c.z + cam_right.z*x + cam_up.z*y};
+            if (!j) { prev = next; continue; }
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         c,.15f+.85f*pulse,.06f,.04f,1,
+                         prev,.035f,.02f,.02f,1, next,.035f,.02f,.02f,1);
+            prev = next;
+        }
+        c.y += .36f;
+        push_tapered_diamond_needle(&vfx_count,MAX_VFX_BATCH_VERTS,c,cam_up,cam_right,
+                                    .32f,.09f,1,.66f,.14f,1,1,.3f,0);
+        c.y += .18f;
+        push_soft_radial_fan(&vfx_count,MAX_VFX_BATCH_VERTS,c,cam_right,cam_up,
+                             .22f+.16f*pulse,12,1,1,.5f,1,1,.18f,0);
+    }
     for (int i = 0; i < MAX_PARTICLES; ++i) {
         const Particle *p = &g_ctx.particles[i];
         if (!p->active) continue;
@@ -2968,6 +3041,7 @@ void combat_update(GameState *state, float dt) {
     }
 
     rebuild_spatial_grid(state);
+    update_bombs(state, sim_dt);
     update_player_and_controls(state, sim_dt, raw_dt);
     update_enemies(state, sim_dt);
     update_vfx(raw_dt * clampf(state->combat.time_scale, 0.35f, 1.0f));
