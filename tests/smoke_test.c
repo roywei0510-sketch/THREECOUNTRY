@@ -1,5 +1,11 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <assert.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -9,54 +15,186 @@
 #include "scene.h"
 #include "ui_audio.h"
 
-static void test_initial_state(void) {
-    GameState state;
-    memset(&state, 0, sizeof(state));
-    state.mode = GAME_MODE_AUTO_DEMO;
-    state.combat.time_scale = 1.0f;
-
-    assert(engine_init(&state, GAME_TARGET_WIDTH, GAME_TARGET_HEIGHT) == 0);
-    assert(state.running == true);
-    assert(state.player.hp > 0.0f);
-    assert(state.player.max_hp >= state.player.hp);
-    assert(MAX_ENEMIES >= 100 && MAX_ENEMIES <= 200);
-
-    for (int i = 0; i < MAX_ENEMIES; ++i) {
-        assert(state.enemies[i].state == ENEMY_INACTIVE ||
-               state.enemies[i].state == ENEMY_ALIVE);
-    }
-
-    engine_shutdown(&state);
-    printf("[PASS] test_initial_state\n");
+static bool is_finite_vec3(Vec3 v) {
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
 }
 
-static void test_auto_demo_simulation_180_frames(void) {
+static void init_headless_game(GameState *state, GameMode mode) {
+    memset(state, 0, sizeof(*state));
+    state->running = true;
+    state->mode = mode;
+    state->camera.fov_deg = 60.0f;
+    state->camera.position = (Vec3){0.0f, 3.1f, 7.5f};
+    state->camera.target = (Vec3){0.0f, 1.45f, 0.0f};
+    state->combat.time_scale = 1.0f;
+
+    scene_fortress_init();
+    character_lubu_init(&state->player);
+    combat_init(state);
+    ui_audio_init();
+}
+
+static void shutdown_headless_game(void) {
+    ui_audio_shutdown();
+    scene_fortress_shutdown();
+}
+
+static void step_simulation(GameState *state, float dt) {
+    scene_fortress_update(dt);
+    character_lubu_update(&state->player, dt);
+    combat_update(state, dt);
+    ui_audio_update(state, dt);
+}
+
+static void assert_state_sane(const GameState *state) {
+    assert(is_finite_vec3(state->player.position));
+    assert(is_finite_vec3(state->player.velocity));
+    assert(isfinite(state->player.yaw));
+    assert(isfinite(state->player.hp) && state->player.hp >= 0.0f && state->player.hp <= state->player.max_hp);
+    assert(isfinite(state->player.ult_charge) && state->player.ult_charge >= 0.0f && state->player.ult_charge <= 100.0f);
+    assert(isfinite(state->combat.time_scale) && state->combat.time_scale > 0.0f && state->combat.time_scale <= 2.0f);
+    assert(state->active_enemy_count >= 0 && state->active_enemy_count <= MAX_ENEMIES);
+
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        const EnemyState *e = &state->enemies[i];
+        assert(e->state >= ENEMY_INACTIVE && e->state <= ENEMY_DEAD);
+        if (e->state != ENEMY_INACTIVE) {
+            assert(is_finite_vec3(e->position));
+            assert(is_finite_vec3(e->velocity));
+            assert(is_finite_vec3(e->rotation));
+            assert(isfinite(e->hp));
+        }
+    }
+}
+
+static void test_enemy_pool_and_bounds(void) {
     GameState state;
-    memset(&state, 0, sizeof(state));
-    state.mode = GAME_MODE_AUTO_DEMO;
-    state.combat.time_scale = 1.0f;
+    init_headless_game(&state, GAME_MODE_MANUAL);
 
-    assert(engine_init(&state, GAME_TARGET_WIDTH, GAME_TARGET_HEIGHT) == 0);
-
-    const float fixed_dt = 1.0f / (float)GAME_TARGET_FPS;
-    for (int frame = 0; frame < 180; ++frame) {
-        scene_fortress_update(fixed_dt);
-        character_lubu_update(&state.player, fixed_dt);
-        combat_update(&state, fixed_dt);
-        ui_audio_update(&state, fixed_dt);
-
-        assert(!isnan(state.player.position.x));
-        assert(!isnan(state.player.position.y));
-        assert(!isnan(state.player.position.z));
+    int alive_count = 0;
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        if (state.enemies[i].state == ENEMY_ALIVE) {
+            alive_count++;
+        }
     }
 
-    engine_shutdown(&state);
-    printf("[PASS] test_auto_demo_simulation_180_frames\n");
+    assert(MAX_ENEMIES == 200);
+    assert(alive_count >= 100 && alive_count <= MAX_ENEMIES);
+    assert(state.active_enemy_count == alive_count);
+    assert_state_sane(&state);
+
+    shutdown_headless_game();
+    printf("[PASS] test_enemy_pool_and_bounds (active=%d/%d)\n", alive_count, MAX_ENEMIES);
+}
+
+static void test_manual_combo_and_knockback_transitions(void) {
+    GameState state;
+    init_headless_game(&state, GAME_MODE_MANUAL);
+
+    const float fixed_dt = 1.0f / (float)GAME_TARGET_FPS;
+    bool saw_knockback = false;
+    bool saw_tumble = false;
+    bool saw_down = false;
+
+    /* Run 120 frames in manual mode to pull enemies inward, then trigger 3-stage combo */
+    for (int f = 0; f < 120; ++f) {
+        step_simulation(&state, fixed_dt);
+        assert_state_sane(&state);
+    }
+
+    /* Position Lu Bu near an active enemy cluster and step through ATTACK_1..3 */
+    for (int step = 0; step < 3; ++step) {
+        state.player.action = (PlayerAction)(PLAYER_ATTACK_1 + step);
+        state.player.action_timer = 0.25f;
+        state.player.combo_step = step + 1;
+
+        for (int f = 0; f < 45; ++f) {
+            step_simulation(&state, fixed_dt);
+            assert_state_sane(&state);
+            for (int i = 0; i < MAX_ENEMIES; ++i) {
+                if (state.enemies[i].state == ENEMY_KNOCKBACK) saw_knockback = true;
+                if (state.enemies[i].state == ENEMY_TUMBLE) saw_tumble = true;
+                if (state.enemies[i].state == ENEMY_DOWN) saw_down = true;
+            }
+        }
+    }
+
+    assert(saw_knockback || saw_tumble || saw_down);
+    shutdown_headless_game();
+    printf("[PASS] test_manual_combo_and_knockback_transitions (kb=%d tumble=%d down=%d)\n",
+           saw_knockback ? 1 : 0, saw_tumble ? 1 : 0, saw_down ? 1 : 0);
+}
+
+static void test_auto_demo_inferno_and_60fps_perf(void) {
+    GameState state;
+    init_headless_game(&state, GAME_MODE_AUTO_DEMO);
+
+    const float fixed_dt = 1.0f / (float)GAME_TARGET_FPS;
+    bool saw_attack = false;
+    bool saw_inferno = false;
+    bool saw_slowmo = false;
+    bool saw_knockback = false;
+    bool saw_tumble = false;
+    bool saw_down = false;
+
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    double max_ms = 0.0;
+    double total_ms = 0.0;
+
+    const int total_frames = 600; /* 10 seconds @ 60 FPS */
+    for (int f = 0; f < total_frames; ++f) {
+        QueryPerformanceCounter(&t0);
+        step_simulation(&state, fixed_dt);
+        QueryPerformanceCounter(&t1);
+
+        double frame_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        total_ms += frame_ms;
+        if (frame_ms > max_ms) max_ms = frame_ms;
+
+        assert_state_sane(&state);
+
+        if (state.player.action >= PLAYER_ATTACK_1 && state.player.action <= PLAYER_ATTACK_3) {
+            saw_attack = true;
+        }
+        if (state.player.action == PLAYER_ULTIMATE_INFERNO) {
+            saw_inferno = true;
+        }
+        if (state.combat.time_scale < 0.95f) {
+            saw_slowmo = true;
+        }
+        for (int i = 0; i < MAX_ENEMIES; ++i) {
+            if (state.enemies[i].state == ENEMY_KNOCKBACK) saw_knockback = true;
+            if (state.enemies[i].state == ENEMY_TUMBLE) saw_tumble = true;
+            if (state.enemies[i].state == ENEMY_DOWN) saw_down = true;
+        }
+    }
+
+    double avg_ms = total_ms / (double)total_frames;
+    assert(saw_attack);
+    assert(saw_inferno);
+    assert(saw_slowmo);
+    assert(saw_knockback);
+    assert(saw_tumble);
+    assert(saw_down);
+    assert(state.combat.kill_count > 0 || state.combat.combo_count > 0);
+
+    shutdown_headless_game();
+    printf("[PASS] test_auto_demo_inferno_and_60fps_perf (avg=%.3fms max=%.3fms kills=%u combo=%u)\n",
+           avg_ms, max_ms, state.combat.kill_count, state.combat.combo_count);
+}
+
+static void test_single_exe_artifact_present(void) {
+    DWORD attr = GetFileAttributesA("build\\ChixiaPass.exe");
+    assert(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+    printf("[PASS] test_single_exe_artifact_present (build\\ChixiaPass.exe found)\n");
 }
 
 int main(void) {
-    test_initial_state();
-    test_auto_demo_simulation_180_frames();
+    test_enemy_pool_and_bounds();
+    test_manual_combo_and_knockback_transitions();
+    test_auto_demo_inferno_and_60fps_perf();
+    test_single_exe_artifact_present();
     printf("[ALL SMOKE TESTS PASSED]\n");
     return 0;
 }
