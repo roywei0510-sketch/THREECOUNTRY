@@ -616,10 +616,149 @@ static void update_enemies(GameState *state, float dt) {
                 }
                 break;
             }
+
+            case ENEMY_KNOCKBACK: {
+                active_count++;
+                e->state_timer -= dt;
+                e->velocity.y += GRAVITY_ACCEL * dt;
+                e->position.x = clampf(e->position.x + e->velocity.x * dt,
+                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.y += e->velocity.y * dt;
+                e->position.z = clampf(e->position.z + e->velocity.z * dt,
+                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+
+                /* Initial knockback tilt */
+                e->rotation.x += aux->angular_vel.x * 0.45f * dt;
+                e->rotation.z += aux->angular_vel.z * 0.35f * dt;
+
+                if (e->state_timer <= 0.0f) {
+                    e->state = ENEMY_TUMBLE;
+                }
+                if (e->position.y < 0.0f) {
+                    e->position.y = 0.0f;
+                    e->state = ENEMY_TUMBLE;
+                }
+                break;
+            }
+
+            case ENEMY_TUMBLE: {
+                active_count++;
+                e->velocity.y += GRAVITY_ACCEL * dt;
+                e->velocity.x *= (1.0f - clampf(0.45f * dt, 0.0f, 0.9f));
+                e->velocity.z *= (1.0f - clampf(0.45f * dt, 0.0f, 0.9f));
+
+                e->position.x = clampf(e->position.x + e->velocity.x * dt,
+                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.y += e->velocity.y * dt;
+                e->position.z = clampf(e->position.z + e->velocity.z * dt,
+                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+
+                /* Mid-air acrobatic tumbling */
+                e->rotation.x += aux->angular_vel.x * dt;
+                e->rotation.y += aux->angular_vel.y * dt;
+                e->rotation.z += aux->angular_vel.z * dt;
+
+                if (aux->inferno_hit && rng_float01() < dt * 18.0f) {
+                    Vec3 trail_pos = {e->position.x, e->position.y + 0.7f, e->position.z};
+                    Vec3 trail_vel = {rng_range(-0.8f, 0.8f), rng_range(0.8f, 2.2f), rng_range(-0.8f, 0.8f)};
+                    spawn_particle(PARTICLE_EMBER, trail_pos, trail_vel,
+                                   0.32f, 0.20f, 0.04f, 1.0f, 0.45f, 0.08f, 0.9f);
+                }
+
+                if (e->position.y <= 0.0f) {
+                    e->position.y = 0.0f;
+                    if (!aux->bounced && e->velocity.y < -6.0f) {
+                        aux->bounced = true;
+                        e->velocity.y = -e->velocity.y * 0.28f;
+                        e->velocity.x *= 0.55f;
+                        e->velocity.z *= 0.55f;
+                        aux->angular_vel.x *= 0.55f;
+                        aux->angular_vel.z *= 0.55f;
+                        emit_ground_dust(e->position, 3, 0.85f);
+                        if (g_ctx.fall_sfx_cooldown <= 0.0f) {
+                            ui_audio_play_sfx(SFX_BODY_FALL);
+                            g_ctx.fall_sfx_cooldown = 0.08f;
+                        }
+                    } else {
+                        e->velocity.y = 0.0f;
+                        e->velocity.x *= 0.35f;
+                        e->velocity.z *= 0.35f;
+                        e->rotation.x = COMBAT_PI * 0.5f;
+                        e->rotation.z = 0.0f;
+                        e->state = ENEMY_DOWN;
+                        e->state_timer = (e->hp <= 0.0f) ? 0.55f : rng_range(0.95f, 1.45f);
+                        emit_ground_dust(e->position, 2, 0.6f);
+                        if (g_ctx.fall_sfx_cooldown <= 0.0f) {
+                            ui_audio_play_sfx(SFX_BODY_FALL);
+                            g_ctx.fall_sfx_cooldown = 0.08f;
+                        }
+                    }
+                }
+                break;
+            }
+
+            case ENEMY_DOWN: {
+                active_count++;
+                e->state_timer -= dt;
+                /* Ground slide friction */
+                float friction = clampf(1.0f - 7.0f * dt, 0.0f, 1.0f);
+                e->velocity.x *= friction;
+                e->velocity.z *= friction;
+                e->position.x = clampf(e->position.x + e->velocity.x * dt,
+                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.z = clampf(e->position.z + e->velocity.z * dt,
+                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.y = 0.0f;
+
+                if (e->state_timer <= 0.0f) {
+                    if (e->hp <= 0.0f) {
+                        e->state = ENEMY_DEAD;
+                        e->state_timer = 1.4f;
+                    } else {
+                        /* Recover and rejoin the encirclement */
+                        e->state = ENEMY_ALIVE;
+                        e->state_timer = 0.0f;
+                        aux->inferno_hit = false;
+                    }
+                }
+                break;
+            }
+
+            case ENEMY_DEAD: {
+                e->state_timer -= dt;
+                /* Sink slightly into battlefield dust before recycling slot */
+                if (e->state_timer < 0.6f) {
+                    e->position.y -= dt * 0.9f;
+                }
+                if (e->state_timer <= 0.0f) {
+                    e->state = ENEMY_INACTIVE;
+                    e->position.y = 0.0f;
+                }
+                break;
+            }
         }
     }
+
+    /* Continuously maintain 100-200 active soldiers on the battlefield */
+    g_ctx.reinforce_timer -= dt;
+    if (active_count < TARGET_ENEMY_COUNT && g_ctx.reinforce_timer <= 0.0f) {
+        int needed = TARGET_ENEMY_COUNT - active_count;
+        int batch = (active_count < MIN_ENEMY_COUNT) ? needed : (needed > 10 ? 10 : needed);
+        int spawned = 0;
+
+        for (int i = 0; i < MAX_ENEMIES && spawned < batch; ++i) {
+            if (state->enemies[i].state == ENEMY_INACTIVE) {
+                spawn_enemy_at_slot(state, i, 22.0f, 36.0f);
+                spawned++;
+                active_count++;
+            }
+        }
+        g_ctx.reinforce_timer = (active_count < MIN_ENEMY_COUNT) ? 0.05f : 0.45f;
+    }
+
     state->active_enemy_count = active_count;
 }
+
 
 void combat_init(GameState *state) { (void)state; }
 void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
