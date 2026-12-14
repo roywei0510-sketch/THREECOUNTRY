@@ -26,6 +26,13 @@ typedef struct {
 
 static EnginePlatform s_plat;
 
+/* 結局鏡頭使用未縮放的秒數，播放完才交給結算介面。 */
+bool scene_fortress_render_ending(const PlayerState *player, float seconds);
+
+static bool battle_ended(const GameState *state) {
+    return state->player.hp <= 0.0f || state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS_GOAL;
+}
+
 static LRESULT CALLBACK engine_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     LRESULT res = 0;
     if (engine_input_handle_wndproc(hwnd, msg, wparam, lparam, &res)) {
@@ -131,11 +138,10 @@ static Vec3 resolve_camera_wall_collision(Vec3 target, Vec3 pos) {
 
 static void update_back_tracking_camera(GameState *state, float real_dt) {
     CameraState *cam = &state->camera;
-    bool is_end_screen = (state->player.hp <= 0.0f || state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS_GOAL);
 
-    if (state->mode == GAME_MODE_MANUAL && !is_end_screen) {
+    if (state->mode == GAME_MODE_MANUAL) {
         s_plat.cam_orbit_yaw -= engine_input_get_mouse_dx() * 0.0035f;
-    } else if (!is_end_screen) {
+    } else {
         /* Smoothly trail behind Lu Bu in auto-demo mode (combat_vfx yaw=0 faces +Z, model yaw=0 faces -Z) */
         float target_cam_yaw = state->player.yaw + ENGINE_PI;
         float diff = target_cam_yaw - s_plat.cam_orbit_yaw;
@@ -219,6 +225,9 @@ void engine_run(GameState *state) {
 
     const float fixed_dt = 1.0f / (float)GAME_TARGET_FPS;
     double accumulator = 0.0;
+    double ending_seconds = 0.0;
+    bool film_finished = false;
+    bool results_visible = false;
 
     while (state->running && !s_plat.quit_requested) {
         engine_input_begin_frame();
@@ -237,7 +246,7 @@ void engine_run(GameState *state) {
 
         engine_input_poll_async(s_plat.hwnd, s_plat.win_width, s_plat.win_height);
 
-        if (engine_input_was_toggle_mode_pressed()) {
+        if (!battle_ended(state) && engine_input_was_toggle_mode_pressed()) {
             state->mode = (state->mode == GAME_MODE_MANUAL) ? GAME_MODE_AUTO_DEMO : GAME_MODE_MANUAL;
         }
         if (engine_input_was_toggle_record_pressed()) {
@@ -248,8 +257,7 @@ void engine_run(GameState *state) {
             }
         }
 
-        bool is_end_screen = (state->player.hp <= 0.0f || state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS_GOAL);
-        if (is_end_screen) {
+        if (results_visible) {
             bool want_restart = engine_input_was_restart_pressed();
             bool want_quit = false;
 
@@ -270,6 +278,9 @@ void engine_run(GameState *state) {
                 break;
             }
             if (want_restart) {
+                ending_seconds = 0.0;
+                film_finished = false;
+                results_visible = false;
                 state->elapsed_time = 0.0f;
                 state->combat.time_scale = 1.0f;
                 s_plat.cam_orbit_yaw = 0.0f;
@@ -296,9 +307,18 @@ void engine_run(GameState *state) {
             /* combat_update applies time_scale internally while keeping hitstop/cinematics on real dt */
             combat_update(state, fixed_dt);
 
-            /* Camera & HUD stay responsive at real-time dt during slow motion */
-            update_back_tracking_camera(state, fixed_dt);
-            ui_audio_update(state, fixed_dt);
+            /* 勝負成立的當幀就暫停戰鬥 HUD，避免結算先閃現。 */
+            if (battle_ended(state)) {
+                if (film_finished) {
+                    ui_audio_update(state, fixed_dt);
+                    results_visible = true;
+                } else {
+                    ending_seconds += fixed_dt;
+                }
+            } else {
+                update_back_tracking_camera(state, fixed_dt);
+                ui_audio_update(state, fixed_dt);
+            }
 
             accumulator -= (double)fixed_dt;
         }
@@ -312,20 +332,24 @@ void engine_run(GameState *state) {
         /* Pass 2: HDR Scene + Fixed-Pipeline Character/Fortress/Combat */
         engine_render_begin_hdr_pass();
         engine_render_sync_fixed_pipeline();
-        scene_fortress_render(&state->camera);
-
-        PlayerState render_player = state->player;
-        render_player.yaw += ENGINE_PI;
-        character_lubu_render(&render_player);
-
-        combat_render_enemies_and_vfx(state);
+        if (battle_ended(state)) {
+            film_finished = scene_fortress_render_ending(&state->player, (float)ending_seconds);
+        } else {
+            scene_fortress_render(&state->camera);
+            PlayerState render_player = state->player;
+            render_player.yaw += ENGINE_PI;
+            character_lubu_render(&render_player);
+            combat_render_enemies_and_vfx(state);
+        }
 
         /* Pass 3: Bloom + ACES Composite -> 1920x1080 Final FBO */
         engine_render_end_hdr_and_composite(s_plat.win_width, s_plat.win_height);
 
         /* Pass 4: HUD onto 1920x1080 Final FBO so MP4 captures both 3D + HUD */
         engine_render_bind_final_fbo();
-        ui_audio_render_hud(state);
+        if (!battle_ended(state) || results_visible) {
+            ui_audio_render_hud(state);
+        }
 
         /* Record exact 1080p frame if recording is active */
         if (engine_video_is_recording()) {
