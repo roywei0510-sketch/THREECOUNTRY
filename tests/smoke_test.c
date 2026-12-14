@@ -105,7 +105,7 @@ static void test_manual_combo_and_knockback_transitions(void) {
     /* Position Lu Bu near an active enemy cluster and step through ATTACK_1..3 */
     for (int step = 0; step < 3; ++step) {
         state.player.action = (PlayerAction)(PLAYER_ATTACK_1 + step);
-        state.player.action_timer = 0.25f;
+        state.player.action_timer = 0.0f;
         state.player.combo_step = step + 1;
 
         for (int f = 0; f < 45; ++f) {
@@ -159,6 +159,7 @@ static void test_auto_demo_inferno_and_60fps_perf(void) {
         }
         if (state.player.action == PLAYER_ULTIMATE_INFERNO) {
             saw_inferno = true;
+            assert(state.camera.zoom_offset >= -0.01f);
         }
         if (state.combat.time_scale < 0.95f) {
             saw_slowmo = true;
