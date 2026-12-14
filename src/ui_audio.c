@@ -1198,16 +1198,24 @@ static void render_top_left_panel(const GameState *state) {
                          0.24f + 0.25f * mode_glow, 0.12f + 0.10f * auto_pulse, 0.03f, 0.92f);
         draw_slanted_outline(badge_x, badge_y, badge_w, badge_h, 8.0f, 1.8f,
                              1.0f, 0.84f, 0.34f, 0.95f);
-        draw_hud_tex_scaled(HUD_TEX_MODE_AUTO, badge_x + 18.0f, badge_y + 2.0f, 0.86f,
-                            1.0f, 0.92f, 0.55f, 1.0f);
+        float tw = (float)g_hud_tex[HUD_TEX_MODE_AUTO].draw_w * 0.88f;
+        float th = (float)g_hud_tex[HUD_TEX_MODE_AUTO].draw_h * 0.88f;
+        draw_hud_tex_scaled(HUD_TEX_MODE_AUTO,
+                            badge_x + (badge_w - tw) * 0.5f + 4.0f,
+                            badge_y + (badge_h - th) * 0.5f,
+                            0.88f, 1.0f, 0.92f, 0.55f, 1.0f);
     } else {
         draw_slanted_bar(badge_x, badge_y, badge_w, badge_h, 8.0f,
                          0.46f + 0.25f * mode_glow, 0.07f, 0.06f, 0.92f,
                          0.22f + 0.20f * mode_glow, 0.03f, 0.03f, 0.92f);
         draw_slanted_outline(badge_x, badge_y, badge_w, badge_h, 8.0f, 1.8f,
                              0.92f, 0.72f, 0.26f, 0.92f);
-        draw_hud_tex_scaled(HUD_TEX_MODE_MANUAL, badge_x + 18.0f, badge_y + 2.0f, 0.86f,
-                            1.0f, 0.92f, 0.78f, 1.0f);
+        float tw = (float)g_hud_tex[HUD_TEX_MODE_MANUAL].draw_w * 0.88f;
+        float th = (float)g_hud_tex[HUD_TEX_MODE_MANUAL].draw_h * 0.88f;
+        draw_hud_tex_scaled(HUD_TEX_MODE_MANUAL,
+                            badge_x + (badge_w - tw) * 0.5f + 4.0f,
+                            badge_y + (badge_h - th) * 0.5f,
+                            0.88f, 1.0f, 0.92f, 0.78f, 1.0f);
     }
 
     /* 4. 呂布生命條（黑槽 + 延遲金紅扣血殘影 + 鮮赤主血條 + 金色刻度） */
@@ -1224,17 +1232,17 @@ static void render_top_left_panel(const GameState *state) {
     uint32_t cur_hp_int = (uint32_t)(fmaxf(0.0f, state->player.hp) + 0.5f);
     uint32_t max_hp_int = (uint32_t)(((state->player.max_hp > 0.0f) ? state->player.max_hp : 100.0f) + 0.5f);
     float num_scale = 0.24f;
-    float max_w = measure_number_width(max_hp_int, num_scale, 0.72f);
+    float max_w = measure_number_width(max_hp_int, num_scale, 0.78f);
     float slash_w = (float)g_hud_tex[HUD_TEX_SLASH_SEP].draw_w * 0.78f;
-    float cur_w = measure_number_width(cur_hp_int, num_scale, 0.72f);
+    float cur_w = measure_number_width(cur_hp_int, num_scale, 0.78f);
     float hp_num_right = bar_x + bar_w + slant;
     float hp_num_y = hp_label_y + 2.0f;
 
-    draw_hud_number(max_hp_int, hp_num_right - max_w, hp_num_y, num_scale, 0.72f,
+    draw_hud_number(max_hp_int, hp_num_right - max_w, hp_num_y, num_scale, 0.78f,
                     0.82f, 0.72f, 0.54f, 0.92f);
     draw_hud_tex_scaled(HUD_TEX_SLASH_SEP, hp_num_right - max_w - slash_w, hp_label_y + 1.0f, 0.78f,
                         0.82f, 0.65f, 0.30f, 0.85f);
-    draw_hud_number(cur_hp_int, hp_num_right - max_w - slash_w - cur_w, hp_num_y, num_scale, 0.72f,
+    draw_hud_number(cur_hp_int, hp_num_right - max_w - slash_w - cur_w, hp_num_y, num_scale, 0.78f,
                     1.0f, 0.92f, 0.75f, 1.0f);
 
     draw_slanted_bar(bar_x, hp_bar_y, bar_w, hp_bar_h, slant,
@@ -1288,12 +1296,12 @@ static void render_top_left_panel(const GameState *state) {
     }
 
     /* 右下擊破數（擊破 XXX） */
-    float kills_num_w = measure_number_width(state->combat.kill_count, 0.23f, 0.72f);
-    float kills_lbl_w = (float)g_hud_tex[HUD_TEX_KILLS_LABEL].draw_w * 0.80f;
+    float kills_num_w = measure_number_width(state->combat.kill_count, 0.24f, 0.78f);
+    float kills_lbl_w = (float)g_hud_tex[HUD_TEX_KILLS_LABEL].draw_w * 0.82f;
     draw_hud_tex_scaled(HUD_TEX_KILLS_LABEL, hp_num_right - kills_num_w - kills_lbl_w - 4.0f,
-                        ult_label_y + 1.0f, 0.80f, 0.92f, 0.72f, 0.32f, 0.95f);
+                        ult_label_y + 1.0f, 0.82f, 0.92f, 0.72f, 0.32f, 0.95f);
     draw_hud_number(state->combat.kill_count, hp_num_right - kills_num_w,
-                    ult_label_y + 2.0f, 0.23f, 0.72f, 1.0f, 0.88f, 0.44f, 1.0f);
+                    ult_label_y + 2.0f, 0.24f, 0.78f, 1.0f, 0.88f, 0.44f, 1.0f);
 
     if (ult_full) {
         /* 滿格炎爆外發光光暈 */
