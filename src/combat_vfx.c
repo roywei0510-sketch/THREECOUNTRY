@@ -1161,8 +1161,158 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
             state->camera.zoom_offset = 0.0f;
             state->combat.time_scale = 1.0f;
         }
+    } else if (p->action == PLAYER_ATTACK_1 || p->action == PLAYER_ATTACK_2 || p->action == PLAYER_ATTACK_3) {
+        /* Smoothly ensure camera zoom/time_scale return to normal */
+        state->camera.zoom_offset = lerpf(state->camera.zoom_offset, 0.0f, clampf(raw_dt * 6.0f, 0.0f, 1.0f));
+        state->combat.time_scale = lerpf(state->combat.time_scale, 1.0f, clampf(raw_dt * 8.0f, 0.0f, 1.0f));
+
+        if (want_attack) {
+            g_ctx.attack_queued = true;
+        }
+
+        float total_dur = (p->action == PLAYER_ATTACK_1) ? 0.34f :
+                          ((p->action == PLAYER_ATTACK_2) ? 0.36f : 0.48f);
+        float prev_t = p->action_timer;
+        p->action_timer -= sim_dt;
+        float progress = 1.0f - clampf(p->action_timer / total_dur, 0.0f, 1.0f);
+
+        /* Slight steering into swing */
+        if (move_len > 0.1f && progress < 0.35f) {
+            float target_yaw = atan2f(move_x, move_z);
+            p->yaw = turn_towards(p->yaw, target_yaw, sim_dt * 12.0f);
+        }
+
+        /* Forward lunge with friction */
+        float lunge_drag = clampf(1.0f - 6.5f * sim_dt, 0.0f, 1.0f);
+        p->velocity.x *= lunge_drag;
+        p->velocity.z *= lunge_drag;
+        p->position.x = clampf(p->position.x + p->velocity.x * sim_dt, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+        p->position.z = clampf(p->position.z + p->velocity.z * sim_dt, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+
+        /* Emit golden halberd trail motes along the swing arc */
+        g_ctx.trail_emit_timer -= sim_dt;
+        if (g_ctx.trail_emit_timer <= 0.0f && progress < 0.75f) {
+            g_ctx.trail_emit_timer = 0.018f;
+            float sweep_ang = p->yaw + lerpf(-1.5f, 1.5f, progress) * ((p->action == PLAYER_ATTACK_2) ? -1.0f : 1.0f);
+            float r = (p->action == PLAYER_ATTACK_3) ? 5.6f : 4.2f;
+            Vec3 tpos = {p->position.x + sinf(sweep_ang) * r, 1.45f, p->position.z + cosf(sweep_ang) * r};
+            Vec3 tvel = {rng_range(-1.2f, 1.2f), rng_range(0.6f, 2.2f), rng_range(-1.2f, 1.2f)};
+            spawn_particle(PARTICLE_TRAIL, tpos, tvel, 0.28f, 0.24f, 0.04f, 1.0f, 0.85f, 0.28f, 0.95f);
+        }
+
+        /* Trigger hit check at peak swing frame */
+        if (!g_ctx.swing_hit_applied && prev_t > total_dur * 0.55f && p->action_timer <= total_dur * 0.55f) {
+            g_ctx.swing_hit_applied = true;
+            evaluate_melee_hit(state);
+        } else if (!g_ctx.swing_hit_applied && p->action_timer <= 0.0f) {
+            g_ctx.swing_hit_applied = true;
+            evaluate_melee_hit(state);
+        }
+
+        if (p->action_timer <= 0.0f) {
+            if (g_ctx.attack_queued) {
+                int next_step = (p->combo_step % 3) + 1;
+                if (move_len > 0.1f) {
+                    p->yaw = atan2f(move_x, move_z);
+                }
+                start_melee_attack(state, next_step);
+            } else {
+                p->action = (move_len > 0.1f) ? PLAYER_RUN : PLAYER_IDLE;
+                p->action_timer = 0.0f;
+                g_ctx.combo_window_timer = 0.65f;
+            }
+        }
+    } else {
+        /* Idle or Running */
+        state->camera.zoom_offset = lerpf(state->camera.zoom_offset, 0.0f, clampf(raw_dt * 6.0f, 0.0f, 1.0f));
+        state->combat.time_scale = lerpf(state->combat.time_scale, 1.0f, clampf(raw_dt * 8.0f, 0.0f, 1.0f));
+
+        const float run_speed = 11.2f;
+        if (move_len > 0.1f) {
+            p->action = PLAYER_RUN;
+            p->velocity.x = lerpf(p->velocity.x, move_x * run_speed, clampf(sim_dt * 14.0f, 0.0f, 1.0f));
+            p->velocity.z = lerpf(p->velocity.z, move_z * run_speed, clampf(sim_dt * 14.0f, 0.0f, 1.0f));
+            float target_yaw = atan2f(move_x, move_z);
+            p->yaw = turn_towards(p->yaw, target_yaw, sim_dt * 15.0f);
+        } else {
+            p->action = PLAYER_IDLE;
+            float stop_drag = clampf(1.0f - 14.0f * sim_dt, 0.0f, 1.0f);
+            p->velocity.x *= stop_drag;
+            p->velocity.z *= stop_drag;
+        }
+
+        p->position.x = clampf(p->position.x + p->velocity.x * sim_dt, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+        p->position.y = 0.0f;
+        p->position.z = clampf(p->position.z + p->velocity.z * sim_dt, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+
+        if (want_attack) {
+            int next_step = (g_ctx.combo_window_timer > 0.0f) ? ((p->combo_step % 3) + 1) : 1;
+            if (move_len > 0.1f) {
+                p->yaw = atan2f(move_x, move_z);
+            }
+            start_melee_attack(state, next_step);
+        }
     }
 }
+
+/* -------------------------------------------------------------------------- */
+/* VFX Pool Update                                                            */
+/* -------------------------------------------------------------------------- */
+
+static void update_vfx(float dt) {
+    for (int i = 0; i < MAX_PARTICLES; ++i) {
+        Particle *p = &g_ctx.particles[i];
+        if (!p->active) continue;
+
+        p->age += dt;
+        if (p->age >= p->lifetime) {
+            p->active = false;
+            continue;
+        }
+
+        if (p->kind == PARTICLE_SPARK) {
+            p->vel.y += GRAVITY_ACCEL * 0.75f * dt;
+        } else if (p->kind == PARTICLE_EMBER) {
+            p->vel.y += 1.6f * dt;
+            p->vel.x *= (1.0f - clampf(1.2f * dt, 0.0f, 0.9f));
+            p->vel.z *= (1.0f - clampf(1.2f * dt, 0.0f, 0.9f));
+        } else if (p->kind == PARTICLE_FIRE_PLUME) {
+            p->vel.x *= (1.0f - clampf(2.6f * dt, 0.0f, 0.9f));
+            p->vel.y += 2.2f * dt;
+            p->vel.z *= (1.0f - clampf(2.6f * dt, 0.0f, 0.9f));
+        } else if (p->kind == PARTICLE_DUST) {
+            p->vel.x *= (1.0f - clampf(3.0f * dt, 0.0f, 0.9f));
+            p->vel.y *= (1.0f - clampf(2.0f * dt, 0.0f, 0.9f));
+            p->vel.z *= (1.0f - clampf(3.0f * dt, 0.0f, 0.9f));
+        }
+
+        p->pos.x += p->vel.x * dt;
+        p->pos.y += p->vel.y * dt;
+        p->pos.z += p->vel.z * dt;
+
+        if (p->pos.y < 0.04f && p->kind == PARTICLE_SPARK) {
+            p->pos.y = 0.04f;
+            p->vel.y = -p->vel.y * 0.35f;
+        }
+    }
+
+    for (int i = 0; i < MAX_SLASH_ARCS; ++i) {
+        if (!g_ctx.slash_arcs[i].active) continue;
+        g_ctx.slash_arcs[i].age += dt;
+        if (g_ctx.slash_arcs[i].age >= g_ctx.slash_arcs[i].lifetime) {
+            g_ctx.slash_arcs[i].active = false;
+        }
+    }
+
+    for (int i = 0; i < MAX_SHOCKWAVES; ++i) {
+        if (!g_ctx.shockwaves[i].active) continue;
+        g_ctx.shockwaves[i].age += dt;
+        if (g_ctx.shockwaves[i].age >= g_ctx.shockwaves[i].lifetime) {
+            g_ctx.shockwaves[i].active = false;
+        }
+    }
+}
+
 
 void combat_init(GameState *state) { (void)state; }
 void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
