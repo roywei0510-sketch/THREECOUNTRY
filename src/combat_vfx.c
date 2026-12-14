@@ -186,6 +186,36 @@ static float clampf(float v, float lo, float hi) {
     return v;
 }
 
+static void confine_to_fortress(Vec3 *pos, Vec3 *vel, float radius, float bounce) {
+    const float min_x = -32.0f + radius;
+    const float max_x =  32.0f - radius;
+    const float max_z =  38.0f - radius;
+
+    if (pos->x < min_x) {
+        pos->x = min_x;
+        if (vel && vel->x < 0.0f) vel->x = -vel->x * bounce;
+    } else if (pos->x > max_x) {
+        pos->x = max_x;
+        if (vel && vel->x > 0.0f) vel->x = -vel->x * bounce;
+    }
+
+    /* Respect Red Gate (-23.5) and Gatehouse (-24.5) in front of the North Wall (-26.5) */
+    float min_z = -26.5f + radius;
+    if (fabsf(pos->x) < 5.7f + radius) {
+        min_z = -23.5f + radius;
+    } else if (fabsf(pos->x) < 7.0f + radius) {
+        min_z = -24.5f + radius;
+    }
+
+    if (pos->z < min_z) {
+        pos->z = min_z;
+        if (vel && vel->z < 0.0f) vel->z = -vel->z * bounce;
+    } else if (pos->z > max_z) {
+        pos->z = max_z;
+        if (vel && vel->z > 0.0f) vel->z = -vel->z * bounce;
+    }
+}
+
 static float lerpf(float a, float b, float t) {
     return a + (b - a) * t;
 }
@@ -386,9 +416,10 @@ static void spawn_enemy_at_slot(GameState *state, int idx, float min_dist, float
     float px = state->player.position.x;
     float pz = state->player.position.z;
 
-    e->position.x = clampf(px + sinf(angle) * dist, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+    e->position.x = px + sinf(angle) * dist;
     e->position.y = 0.0f;
-    e->position.z = clampf(pz + cosf(angle) * dist, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+    e->position.z = pz + cosf(angle) * dist;
+    confine_to_fortress(&e->position, NULL, 0.65f, 0.0f);
     e->velocity = (Vec3){0.0f, 0.0f, 0.0f};
     e->rotation = (Vec3){0.0f, 0.0f, 0.0f};
     e->yaw = atan2f(px - e->position.x, pz - e->position.z);
@@ -591,11 +622,10 @@ static void update_enemies(GameState *state, float dt) {
                 e->velocity.y = 0.0f;
                 e->velocity.z = lerpf(e->velocity.z, target_vz, blend);
 
-                e->position.x = clampf(e->position.x + e->velocity.x * dt,
-                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.x += e->velocity.x * dt;
                 e->position.y = 0.0f;
-                e->position.z = clampf(e->position.z + e->velocity.z * dt,
-                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.z += e->velocity.z * dt;
+                confine_to_fortress(&e->position, &e->velocity, 0.6f, 0.0f);
 
                 /* Smoothly recover upright posture and face player */
                 e->rotation.x = lerpf(e->rotation.x, 0.0f, clampf(dt * 10.0f, 0.0f, 1.0f));
@@ -622,11 +652,10 @@ static void update_enemies(GameState *state, float dt) {
                 active_count++;
                 e->state_timer -= dt;
                 e->velocity.y += GRAVITY_ACCEL * dt;
-                e->position.x = clampf(e->position.x + e->velocity.x * dt,
-                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.x += e->velocity.x * dt;
                 e->position.y += e->velocity.y * dt;
-                e->position.z = clampf(e->position.z + e->velocity.z * dt,
-                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.z += e->velocity.z * dt;
+                confine_to_fortress(&e->position, &e->velocity, 0.6f, 0.35f);
 
                 /* Initial knockback tilt */
                 e->rotation.x += aux->angular_vel.x * 0.45f * dt;
@@ -648,11 +677,10 @@ static void update_enemies(GameState *state, float dt) {
                 e->velocity.x *= (1.0f - clampf(0.45f * dt, 0.0f, 0.9f));
                 e->velocity.z *= (1.0f - clampf(0.45f * dt, 0.0f, 0.9f));
 
-                e->position.x = clampf(e->position.x + e->velocity.x * dt,
-                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.x += e->velocity.x * dt;
                 e->position.y += e->velocity.y * dt;
-                e->position.z = clampf(e->position.z + e->velocity.z * dt,
-                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.z += e->velocity.z * dt;
+                confine_to_fortress(&e->position, &e->velocity, 0.6f, 0.35f);
 
                 /* Mid-air acrobatic tumbling */
                 e->rotation.x += aux->angular_vel.x * dt;
@@ -705,11 +733,10 @@ static void update_enemies(GameState *state, float dt) {
                 float friction = clampf(1.0f - 7.0f * dt, 0.0f, 1.0f);
                 e->velocity.x *= friction;
                 e->velocity.z *= friction;
-                e->position.x = clampf(e->position.x + e->velocity.x * dt,
-                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
-                e->position.z = clampf(e->position.z + e->velocity.z * dt,
-                                       -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+                e->position.x += e->velocity.x * dt;
+                e->position.z += e->velocity.z * dt;
                 e->position.y = 0.0f;
+                confine_to_fortress(&e->position, &e->velocity, 0.6f, 0.0f);
 
                 if (e->state_timer <= 0.0f) {
                     if (e->hp <= 0.0f) {
@@ -1192,8 +1219,9 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
         float lunge_drag = clampf(1.0f - 6.5f * sim_dt, 0.0f, 1.0f);
         p->velocity.x *= lunge_drag;
         p->velocity.z *= lunge_drag;
-        p->position.x = clampf(p->position.x + p->velocity.x * sim_dt, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
-        p->position.z = clampf(p->position.z + p->velocity.z * sim_dt, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+        p->position.x += p->velocity.x * sim_dt;
+        p->position.z += p->velocity.z * sim_dt;
+        confine_to_fortress(&p->position, &p->velocity, 0.85f, 0.0f);
 
         /* Emit golden halberd trail motes along the swing arc */
         g_ctx.trail_emit_timer -= sim_dt;
@@ -1249,9 +1277,10 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
             p->velocity.z *= stop_drag;
         }
 
-        p->position.x = clampf(p->position.x + p->velocity.x * sim_dt, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+        p->position.x += p->velocity.x * sim_dt;
         p->position.y = 0.0f;
-        p->position.z = clampf(p->position.z + p->velocity.z * sim_dt, -ARENA_HALF_EXTENT, ARENA_HALF_EXTENT);
+        p->position.z += p->velocity.z * sim_dt;
+        confine_to_fortress(&p->position, &p->velocity, 0.85f, 0.0f);
 
         if (want_attack) {
             int next_step = (g_ctx.combo_window_timer > 0.0f) ? ((p->combo_step % 3) + 1) : 1;

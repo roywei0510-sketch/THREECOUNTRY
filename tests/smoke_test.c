@@ -185,6 +185,34 @@ static void test_auto_demo_inferno_and_60fps_perf(void) {
            avg_ms, max_ms, state.combat.kill_count, state.combat.combo_count);
 }
 
+static void test_fortress_wall_collision_bounds(void) {
+    GameState state;
+    init_headless_game(&state, GAME_MODE_MANUAL);
+
+    const float fixed_dt = 1.0f / (float)GAME_TARGET_FPS;
+    /* Drive Lu Bu lunge straight into the North Red Gate and East Wall */
+    state.player.position = (Vec3){0.0f, 0.0f, -22.0f};
+    state.player.action = PLAYER_ATTACK_1;
+    state.player.action_timer = 0.0f;
+    state.player.velocity = (Vec3){0.0f, 0.0f, -40.0f};
+    for (int f = 0; f < 30; ++f) {
+        step_simulation(&state, fixed_dt);
+    }
+    assert(state.player.position.z >= -23.5f + 0.85f - 0.01f);
+
+    state.player.position = (Vec3){30.5f, 0.0f, 0.0f};
+    state.player.action = PLAYER_ATTACK_1;
+    state.player.action_timer = 0.0f;
+    state.player.velocity = (Vec3){40.0f, 0.0f, 0.0f};
+    for (int f = 0; f < 30; ++f) {
+        step_simulation(&state, fixed_dt);
+    }
+    assert(state.player.position.x <= 32.0f - 0.85f + 0.01f);
+
+    shutdown_headless_game();
+    printf("[PASS] test_fortress_wall_collision_bounds\n");
+}
+
 static void test_single_exe_artifact_present(void) {
     DWORD attr = GetFileAttributesA("build\\ChixiaPass.exe");
     assert(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
@@ -195,6 +223,7 @@ int main(void) {
     test_enemy_pool_and_bounds();
     test_manual_combo_and_knockback_transitions();
     test_auto_demo_inferno_and_60fps_perf();
+    test_fortress_wall_collision_bounds();
     test_single_exe_artifact_present();
     printf("[ALL SMOKE TESTS PASSED]\n");
     return 0;
