@@ -1544,6 +1544,191 @@ static void render_batched_enemies_and_shadows(const GameState *state) {
     }
 }
 
+static void render_batched_vfx(const GameState *state) {
+    /* Camera billboard basis vectors */
+    Vec3 to_cam = {
+        state->camera.position.x - state->camera.target.x,
+        state->camera.position.y - state->camera.target.y,
+        state->camera.position.z - state->camera.target.z
+    };
+    Vec3 cam_fwd = vec3_normalize(to_cam);
+    Vec3 world_up = {0.0f, 1.0f, 0.0f};
+    Vec3 cam_right = vec3_normalize(vec3_cross(world_up, cam_fwd));
+    Vec3 cam_up = vec3_normalize(vec3_cross(cam_fwd, cam_right));
+
+    glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glDepthMask(GL_FALSE);
+
+    /* Pass 1: Alpha-blended battlefield dust particles */
+    int vfx_count = 0;
+    for (int i = 0; i < MAX_PARTICLES; ++i) {
+        const Particle *p = &g_ctx.particles[i];
+        if (!p->active || p->kind != PARTICLE_DUST) continue;
+
+        float t = clampf(p->age / p->lifetime, 0.0f, 1.0f);
+        float sz = lerpf(p->size_start, p->size_end, t);
+        float al = p->a * (1.0f - t);
+
+        Vec3 rx = {cam_right.x * sz, cam_right.y * sz, cam_right.z * sz};
+        Vec3 uy = {cam_up.x * sz, cam_up.y * sz, cam_up.z * sz};
+
+        Vec3 p0 = {p->pos.x - rx.x - uy.x, p->pos.y - rx.y - uy.y, p->pos.z - rx.z - uy.z};
+        Vec3 p1 = {p->pos.x + rx.x - uy.x, p->pos.y + rx.y - uy.y, p->pos.z + rx.z - uy.z};
+        Vec3 p2 = {p->pos.x + rx.x + uy.x, p->pos.y + rx.y + uy.y, p->pos.z + rx.z + uy.z};
+        Vec3 p3 = {p->pos.x - rx.x + uy.x, p->pos.y - rx.y + uy.y, p->pos.z - rx.z + uy.z};
+
+        push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                     p0, p->r, p->g, p->b, al,
+                     p1, p->r, p->g, p->b, al,
+                     p2, p->r, p->g, p->b, al);
+        push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                     p0, p->r, p->g, p->b, al,
+                     p2, p->r, p->g, p->b, al,
+                     p3, p->r, p->g, p->b, al);
+    }
+
+    if (vfx_count > 0) {
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(VfxBatchVertex), &g_ctx.vfx_verts[0].x);
+        glColorPointer(4, GL_FLOAT, (GLsizei)sizeof(VfxBatchVertex), &g_ctx.vfx_verts[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, vfx_count);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+    }
+
+    /* Pass 2: Additive golden slash arcs, ground shockwaves, sparks & Inferno fire */
+    vfx_count = 0;
+
+    /* 2a. Golden halberd slash arcs */
+    for (int i = 0; i < MAX_SLASH_ARCS; ++i) {
+        const SlashArc *s = &g_ctx.slash_arcs[i];
+        if (!s->active) continue;
+
+        float t = clampf(s->age / s->lifetime, 0.0f, 1.0f);
+        float fade = (1.0f - t) * (1.0f - t);
+        float sweep_head = clampf(t * 2.2f, 0.0f, 1.0f);
+        const int segs = 20;
+
+        for (int seg = 0; seg < segs; ++seg) {
+            float u0 = ((float)seg / (float)segs) * sweep_head;
+            float u1 = ((float)(seg + 1) / (float)segs) * sweep_head;
+            float a0 = s->yaw + lerpf(s->start_angle, s->end_angle, u0);
+            float a1 = s->yaw + lerpf(s->start_angle, s->end_angle, u1);
+
+            float tail0 = clampf(u0 / (sweep_head + 1e-4f), 0.0f, 1.0f);
+            float tail1 = clampf(u1 / (sweep_head + 1e-4f), 0.0f, 1.0f);
+
+            float h0 = s->height + sinf(a0 - s->yaw) * s->tilt_x + cosf(a0 - s->yaw) * s->tilt_z;
+            float h1 = s->height + sinf(a1 - s->yaw) * s->tilt_x + cosf(a1 - s->yaw) * s->tilt_z;
+
+            Vec3 in0  = {s->origin.x + sinf(a0) * s->inner_radius, h0, s->origin.z + cosf(a0) * s->inner_radius};
+            Vec3 out0 = {s->origin.x + sinf(a0) * s->outer_radius, h0, s->origin.z + cosf(a0) * s->outer_radius};
+            Vec3 in1  = {s->origin.x + sinf(a1) * s->inner_radius, h1, s->origin.z + cosf(a1) * s->inner_radius};
+            Vec3 out1 = {s->origin.x + sinf(a1) * s->outer_radius, h1, s->origin.z + cosf(a1) * s->outer_radius};
+
+            float alpha_in0 = 0.08f * fade * tail0;
+            float alpha_in1 = 0.08f * fade * tail1;
+            float alpha_out0 = 0.95f * fade * tail0;
+            float alpha_out1 = 0.95f * fade * tail1;
+
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         in0, s->r, s->g * 0.65f, s->b * 0.4f, alpha_in0,
+                         out0, s->r, s->g, s->b, alpha_out0,
+                         out1, s->r, s->g, s->b, alpha_out1);
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         in0, s->r, s->g * 0.65f, s->b * 0.4f, alpha_in0,
+                         out1, s->r, s->g, s->b, alpha_out1,
+                         in1, s->r, s->g * 0.65f, s->b * 0.4f, alpha_in1);
+        }
+    }
+
+    /* 2b. Expanding ground shockwave rings */
+    for (int i = 0; i < MAX_SHOCKWAVES; ++i) {
+        const Shockwave *w = &g_ctx.shockwaves[i];
+        if (!w->active) continue;
+
+        float t = clampf(w->age / w->lifetime, 0.0f, 1.0f);
+        float ease = 1.0f - (1.0f - t) * (1.0f - t);
+        float outer_r = lerpf(w->start_radius, w->end_radius, ease);
+        float inner_r = outer_r - w->ring_width * (1.0f - 0.35f * t);
+        if (inner_r < 0.05f) inner_r = 0.05f;
+        float alpha = (1.0f - t) * 0.90f;
+        const int segs = 28;
+
+        for (int seg = 0; seg < segs; ++seg) {
+            float a0 = (COMBAT_TWO_PI * (float)seg) / (float)segs;
+            float a1 = (COMBAT_TWO_PI * (float)(seg + 1)) / (float)segs;
+
+            Vec3 in0  = {w->origin.x + cosf(a0) * inner_r, 0.10f, w->origin.z + sinf(a0) * inner_r};
+            Vec3 out0 = {w->origin.x + cosf(a0) * outer_r, 0.14f, w->origin.z + sinf(a0) * outer_r};
+            Vec3 in1  = {w->origin.x + cosf(a1) * inner_r, 0.10f, w->origin.z + sinf(a1) * inner_r};
+            Vec3 out1 = {w->origin.x + cosf(a1) * outer_r, 0.14f, w->origin.z + sinf(a1) * outer_r};
+
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         in0, w->r, w->g, w->b, 0.0f,
+                         out0, w->r, w->g, w->b, alpha,
+                         out1, w->r, w->g, w->b, alpha);
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         in0, w->r, w->g, w->b, 0.0f,
+                         out1, w->r, w->g, w->b, alpha,
+                         in1, w->r, w->g, w->b, 0.0f);
+        }
+    }
+
+    /* 2c. Additive sparks, embers, fire plumes & weapon trails */
+    for (int i = 0; i < MAX_PARTICLES; ++i) {
+        const Particle *p = &g_ctx.particles[i];
+        if (!p->active || p->kind == PARTICLE_DUST) continue;
+
+        float t = clampf(p->age / p->lifetime, 0.0f, 1.0f);
+        float sz = lerpf(p->size_start, p->size_end, t);
+        float al = p->a * (1.0f - t);
+
+        Vec3 rx, uy;
+        if (p->kind == PARTICLE_SPARK) {
+            /* Velocity-stretched spark streak */
+            Vec3 vdir = vec3_normalize(p->vel);
+            Vec3 side = vec3_normalize(vec3_cross(cam_fwd, vdir));
+            rx = (Vec3){side.x * sz * 0.45f, side.y * sz * 0.45f, side.z * sz * 0.45f};
+            uy = (Vec3){vdir.x * sz * 2.4f, vdir.y * sz * 2.4f, vdir.z * sz * 2.4f};
+        } else {
+            rx = (Vec3){cam_right.x * sz, cam_right.y * sz, cam_right.z * sz};
+            uy = (Vec3){cam_up.x * sz, cam_up.y * sz, cam_up.z * sz};
+        }
+
+        Vec3 p0 = {p->pos.x - rx.x - uy.x, p->pos.y - rx.y - uy.y, p->pos.z - rx.z - uy.z};
+        Vec3 p1 = {p->pos.x + rx.x - uy.x, p->pos.y + rx.y - uy.y, p->pos.z + rx.z - uy.z};
+        Vec3 p2 = {p->pos.x + rx.x + uy.x, p->pos.y + rx.y + uy.y, p->pos.z + rx.z + uy.z};
+        Vec3 p3 = {p->pos.x - rx.x + uy.x, p->pos.y - rx.y + uy.y, p->pos.z - rx.z + uy.z};
+
+        push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                     p0, p->r, p->g, p->b, al,
+                     p1, p->r, p->g, p->b, al,
+                     p2, p->r, p->g, p->b, al);
+        push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                     p0, p->r, p->g, p->b, al,
+                     p2, p->r, p->g, p->b, al,
+                     p3, p->r, p->g, p->b, al);
+    }
+
+    if (vfx_count > 0) {
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(VfxBatchVertex), &g_ctx.vfx_verts[0].x);
+        glColorPointer(4, GL_FLOAT, (GLsizei)sizeof(VfxBatchVertex), &g_ctx.vfx_verts[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, vfx_count);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+    }
+
+    glDepthMask(GL_TRUE);
+}
+
 
 void combat_init(GameState *state) { (void)state; }
 void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
