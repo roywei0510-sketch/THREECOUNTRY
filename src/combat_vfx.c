@@ -1729,7 +1729,99 @@ static void render_batched_vfx(const GameState *state) {
     glDepthMask(GL_TRUE);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Public Combat Interface (include/combat.h)                                 */
+/* -------------------------------------------------------------------------- */
 
-void combat_init(GameState *state) { (void)state; }
-void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
-void combat_render_enemies_and_vfx(const GameState *state) { (void)state; }
+void combat_init(GameState *state) {
+    if (state == NULL) return;
+
+    memset(&g_ctx, 0, sizeof(g_ctx));
+    g_ctx.initialized = true;
+    g_ctx.rng_state = 0xC41A51A7u;
+
+    state->combat.combo_count = 0u;
+    state->combat.combo_reset_timer = 0.0f;
+    state->combat.kill_count = 0u;
+    state->combat.hitstop_timer = 0.0f;
+    state->combat.time_scale = 1.0f;
+    state->camera.shake_intensity = 0.0f;
+    state->camera.zoom_offset = 0.0f;
+
+    for (int i = 0; i < GRID_CELLS; ++i) {
+        g_ctx.grid_head[i] = -1;
+    }
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        g_ctx.grid_next[i] = -1;
+        state->enemies[i].state = ENEMY_INACTIVE;
+    }
+
+    /* Populate initial encircling army (100-200 soldiers in pre-allocated pool) */
+    for (int i = 0; i < TARGET_ENEMY_COUNT && i < MAX_ENEMIES; ++i) {
+        spawn_enemy_at_slot(state, i, 7.5f, 32.0f);
+    }
+    state->active_enemy_count = TARGET_ENEMY_COUNT;
+    rebuild_spatial_grid(state);
+    ui_audio_play_sfx(SFX_WAR_DRUM);
+}
+
+void combat_update(GameState *state, float dt) {
+    if (state == NULL) return;
+    if (!g_ctx.initialized) {
+        combat_init(state);
+    }
+
+    float raw_dt = clampf(dt, 0.0f, 0.05f);
+    if (state->combat.time_scale <= 0.0f) {
+        state->combat.time_scale = 1.0f;
+    }
+
+    /* Decay audio rate-limit timers */
+    if (g_ctx.hit_sfx_cooldown > 0.0f) g_ctx.hit_sfx_cooldown -= raw_dt;
+    if (g_ctx.fall_sfx_cooldown > 0.0f) g_ctx.fall_sfx_cooldown -= raw_dt;
+
+    /* Decay camera shake smoothly */
+    if (state->camera.shake_intensity > 0.0f) {
+        state->camera.shake_intensity -= raw_dt * (2.6f + state->camera.shake_intensity * 3.8f);
+        if (state->camera.shake_intensity < 0.0f) {
+            state->camera.shake_intensity = 0.0f;
+        }
+    }
+
+    /* Update combo reset timer */
+    if (state->combat.combo_reset_timer > 0.0f) {
+        state->combat.combo_reset_timer -= raw_dt;
+        if (state->combat.combo_reset_timer <= 0.0f) {
+            state->combat.combo_reset_timer = 0.0f;
+            state->combat.combo_count = 0u;
+        }
+    }
+
+    /* Hitstop freezes/heavily slows combat motion while keeping VFX crisp */
+    float sim_dt = raw_dt * state->combat.time_scale;
+    if (state->combat.hitstop_timer > 0.0f) {
+        state->combat.hitstop_timer -= raw_dt;
+        if (state->combat.hitstop_timer < 0.0f) {
+            state->combat.hitstop_timer = 0.0f;
+        }
+        sim_dt *= 0.06f;
+    }
+
+    rebuild_spatial_grid(state);
+    update_player_and_controls(state, sim_dt, raw_dt);
+    update_enemies(state, sim_dt);
+    update_vfx(raw_dt * clampf(state->combat.time_scale, 0.35f, 1.0f));
+}
+
+void combat_render_enemies_and_vfx(const GameState *state) {
+    if (state == NULL) return;
+    if (wglGetCurrentContext() == NULL) return;
+
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
+                 GL_CURRENT_BIT | GL_POLYGON_BIT);
+
+    render_batched_enemies_and_shadows(state);
+    render_batched_vfx(state);
+
+    glPopAttrib();
+}
