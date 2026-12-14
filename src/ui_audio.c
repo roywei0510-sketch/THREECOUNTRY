@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "ui_audio.h"
+#include "engine_input.h"
 
 #ifndef GL_CLAMP_TO_EDGE
 #define GL_CLAMP_TO_EDGE 0x812F
@@ -583,7 +584,9 @@ typedef enum {
     HUD_TEX_DEFEAT_TITLE,    /* 力竭陣亡 */
     HUD_TEX_DEFEAT_SUB,      /* 呂布戰死赤霞關 */
     HUD_TEX_MAX_COMBO_LABEL, /* 最高連擊 */
-    HUD_TEX_END_HINT,        /* 按 R 重新挑戰  /  按 ESC 離開 */
+    HUD_TEX_BTN_RESTART,     /* 重新開始 */
+    HUD_TEX_BTN_QUIT,        /* 離開遊戲 */
+    HUD_TEX_END_HINT,        /* 點擊按鈕或按 R 鍵返回開局 */
     HUD_TEX_DIGIT_0,
     HUD_TEX_DIGIT_1,
     HUD_TEX_DIGIT_2,
@@ -903,7 +906,9 @@ static void init_hud_textures(void) {
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_TITLE],    hdc, L"\x529B\x7AED\x9663\x4EA1", 96, FW_HEAVY, 4, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_SUB],      hdc, L"\x5442\x5E03\x6230\x6B7B\x8D64\x971E\x95DC", 34, FW_BOLD, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MAX_COMBO_LABEL], hdc, L"\x6700\x9AD8\x9023\x64CA", 28, FW_BOLD, 2, false);
-    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_END_HINT],        hdc, L"\x6309 R \x91CD\x65B0\x6311\x6230  /  \x6309 ESC \x96E2\x958B", 26, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_RESTART],     hdc, L"\x91CD\x65B0\x958B\x59CB", 32, FW_HEAVY, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_QUIT],        hdc, L"\x96E2\x958B\x904A\x6232", 32, FW_HEAVY, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_END_HINT],        hdc, L"\x9EDE\x64CA\x6309\x9215\x6216\x6309 R \x9375\x8FD4\x56DE\x958B\x5C40", 22, FW_BOLD, 2, false);
 
     for (int d = 0; d < 10; ++d) {
         wchar_t digit_str[2];
@@ -940,7 +945,7 @@ static void shutdown_hud_textures(void) {
 
 #define HUD_VIRTUAL_W 1920.0f
 #define HUD_VIRTUAL_H 1080.0f
-#define HUD_STAGE_CLEAR_KILLS 150u
+#define HUD_STAGE_CLEAR_KILLS HUD_STAGE_CLEAR_KILLS_GOAL
 
 typedef struct {
     bool initialized;
@@ -1562,7 +1567,7 @@ static void render_end_screen(const GameState *state) {
 
     /* 2. 中央黑紅金戰報儀仗底板 */
     const float card_w = 980.0f;
-    const float card_h = 480.0f;
+    const float card_h = 540.0f;
     const float card_x = (HUD_VIRTUAL_W - card_w) * 0.5f;
     const float card_y = (HUD_VIRTUAL_H - card_h) * 0.5f;
 
@@ -1580,7 +1585,7 @@ static void render_end_screen(const GameState *state) {
     float tw = (float)g_hud_tex[title_id].draw_w * title_scale;
     float th = (float)g_hud_tex[title_id].draw_h * title_scale;
     float tx = (HUD_VIRTUAL_W - tw) * 0.5f;
-    float ty = card_y + 52.0f;
+    float ty = card_y + 42.0f;
 
     if (victorious) {
         draw_hud_tex_scaled(title_id, tx, ty, title_scale,
@@ -1592,7 +1597,7 @@ static void render_end_screen(const GameState *state) {
 
     float sw = (float)g_hud_tex[sub_id].draw_w * 1.0f;
     float sx = (HUD_VIRTUAL_W - sw) * 0.5f;
-    float sy = ty + th + 6.0f;
+    float sy = ty + th + 4.0f;
     draw_hud_tex_scaled(sub_id, sx, sy, 1.0f,
                         victorious ? 1.0f : 0.92f,
                         victorious ? 0.88f : 0.72f,
@@ -1600,7 +1605,7 @@ static void render_end_screen(const GameState *state) {
                         0.95f * ease);
 
     /* 4. 戰績統計列（擊破數 & 最高連擊） */
-    float stats_y = card_y + 278.0f;
+    float stats_y = card_y + 266.0f;
     float k_lbl_w = (float)g_hud_tex[HUD_TEX_KILLS_LABEL].draw_w * 1.25f;
     float k_num_w = measure_number_width(state->combat.kill_count, 0.42f, 0.78f);
     float k_total_w = k_lbl_w + 14.0f + k_num_w;
@@ -1619,12 +1624,52 @@ static void render_end_screen(const GameState *state) {
     draw_hud_number(g_hud_anim.max_combo, c_start_x + c_lbl_w + 14.0f, stats_y,
                     0.42f, 0.78f, 1.0f, 0.84f, 0.30f, ease);
 
-    /* 5. 重玩／離開提示 */
+    /* 5. 可點擊按鈕：[ 重新開始 ] 與 [ 離開遊戲 ] */
+    float mx = engine_input_get_hud_mouse_x();
+    float my = engine_input_get_hud_mouse_y();
+    bool hover_restart = engine_input_point_in_rect(mx, my,
+        HUD_BTN_RESTART_X, HUD_BTN_RESTART_Y, HUD_BTN_RESTART_W, HUD_BTN_RESTART_H);
+    bool hover_quit = engine_input_point_in_rect(mx, my,
+        HUD_BTN_QUIT_X, HUD_BTN_QUIT_Y, HUD_BTN_QUIT_W, HUD_BTN_QUIT_H);
+
+    /* [ 重新開始 ] 按鈕（帝王金紅） */
+    draw_slanted_bar(HUD_BTN_RESTART_X, HUD_BTN_RESTART_Y, HUD_BTN_RESTART_W, HUD_BTN_RESTART_H, 10.0f,
+                     hover_restart ? 0.72f : 0.48f, hover_restart ? 0.22f : 0.08f, 0.05f, 0.96f * ease,
+                     hover_restart ? 0.98f : 0.74f, hover_restart ? 0.56f : 0.24f, 0.08f, 0.96f * ease);
+    draw_slanted_outline(HUD_BTN_RESTART_X, HUD_BTN_RESTART_Y, HUD_BTN_RESTART_W, HUD_BTN_RESTART_H, 10.0f,
+                         hover_restart ? 3.2f : 2.0f,
+                         1.0f, hover_restart ? 0.92f : 0.78f, hover_restart ? 0.46f : 0.26f, ease);
+    {
+        float bw = (float)g_hud_tex[HUD_TEX_BTN_RESTART].draw_w;
+        float bh = (float)g_hud_tex[HUD_TEX_BTN_RESTART].draw_h;
+        draw_hud_tex_scaled(HUD_TEX_BTN_RESTART,
+            HUD_BTN_RESTART_X + (HUD_BTN_RESTART_W - bw) * 0.5f + 4.0f,
+            HUD_BTN_RESTART_Y + (HUD_BTN_RESTART_H - bh) * 0.5f,
+            1.0f, 1.0f, hover_restart ? 0.98f : 0.88f, hover_restart ? 0.75f : 0.45f, ease);
+    }
+
+    /* [ 離開遊戲 ] 按鈕（墨黑暗金） */
+    draw_slanted_bar(HUD_BTN_QUIT_X, HUD_BTN_QUIT_Y, HUD_BTN_QUIT_W, HUD_BTN_QUIT_H, 10.0f,
+                     hover_quit ? 0.30f : 0.14f, hover_quit ? 0.09f : 0.06f, hover_quit ? 0.09f : 0.06f, 0.94f * ease,
+                     hover_quit ? 0.44f : 0.22f, hover_quit ? 0.14f : 0.08f, hover_quit ? 0.12f : 0.08f, 0.94f * ease);
+    draw_slanted_outline(HUD_BTN_QUIT_X, HUD_BTN_QUIT_Y, HUD_BTN_QUIT_W, HUD_BTN_QUIT_H, 10.0f,
+                         hover_quit ? 2.8f : 1.8f,
+                         hover_quit ? 0.95f : 0.72f, hover_quit ? 0.52f : 0.54f, hover_quit ? 0.32f : 0.24f, ease);
+    {
+        float bw = (float)g_hud_tex[HUD_TEX_BTN_QUIT].draw_w;
+        float bh = (float)g_hud_tex[HUD_TEX_BTN_QUIT].draw_h;
+        draw_hud_tex_scaled(HUD_TEX_BTN_QUIT,
+            HUD_BTN_QUIT_X + (HUD_BTN_QUIT_W - bw) * 0.5f + 4.0f,
+            HUD_BTN_QUIT_Y + (HUD_BTN_QUIT_H - bh) * 0.5f,
+            1.0f, 0.95f, hover_quit ? 0.85f : 0.74f, hover_quit ? 0.70f : 0.58f, ease);
+    }
+
+    /* 6. 底部輔助提示 */
     float hw = (float)g_hud_tex[HUD_TEX_END_HINT].draw_w * 1.0f;
     float hx = (HUD_VIRTUAL_W - hw) * 0.5f;
-    float hy = card_y + card_h - 86.0f;
+    float hy = card_y + card_h - 46.0f;
     draw_hud_tex_scaled(HUD_TEX_END_HINT, hx, hy, 1.0f,
-                        1.0f, 0.90f, 0.62f, (0.65f + 0.35f * pulse) * ease);
+                        0.95f, 0.84f, 0.58f, (0.60f + 0.35f * pulse) * ease);
 }
 
 /* =========================================================================

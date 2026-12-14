@@ -131,10 +131,11 @@ static Vec3 resolve_camera_wall_collision(Vec3 target, Vec3 pos) {
 
 static void update_back_tracking_camera(GameState *state, float real_dt) {
     CameraState *cam = &state->camera;
+    bool is_end_screen = (state->player.hp <= 0.0f || state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS_GOAL);
 
-    if (state->mode == GAME_MODE_MANUAL) {
+    if (state->mode == GAME_MODE_MANUAL && !is_end_screen) {
         s_plat.cam_orbit_yaw -= engine_input_get_mouse_dx() * 0.0035f;
-    } else {
+    } else if (!is_end_screen) {
         /* Smoothly trail behind Lu Bu in auto-demo mode (combat_vfx yaw=0 faces +Z, model yaw=0 faces -Z) */
         float target_cam_yaw = state->player.yaw + ENGINE_PI;
         float diff = target_cam_yaw - s_plat.cam_orbit_yaw;
@@ -234,10 +235,8 @@ void engine_run(GameState *state) {
         }
         if (!state->running || s_plat.quit_requested) break;
 
-        if (engine_input_was_quit_pressed()) {
-            state->running = false;
-            break;
-        }
+        engine_input_poll_async(s_plat.hwnd, s_plat.win_width, s_plat.win_height);
+
         if (engine_input_was_toggle_mode_pressed()) {
             state->mode = (state->mode == GAME_MODE_MANUAL) ? GAME_MODE_AUTO_DEMO : GAME_MODE_MANUAL;
         }
@@ -248,15 +247,37 @@ void engine_run(GameState *state) {
                 engine_video_start("ChixiaPass_demo.mp4", GAME_TARGET_WIDTH, GAME_TARGET_HEIGHT, GAME_TARGET_FPS);
             }
         }
-        if ((state->player.hp <= 0.0f || state->combat.kill_count >= 150u) &&
-            engine_input_was_restart_pressed()) {
-            state->elapsed_time = 0.0f;
-            state->combat.time_scale = 1.0f;
-            s_plat.cam_orbit_yaw = 0.0f;
-            state->camera.position = (Vec3){0.0f, 3.1f, 7.5f};
-            state->camera.target = (Vec3){0.0f, 1.45f, 0.0f};
-            character_lubu_init(&state->player);
-            combat_init(state);
+
+        bool is_end_screen = (state->player.hp <= 0.0f || state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS_GOAL);
+        if (is_end_screen) {
+            bool want_restart = engine_input_was_restart_pressed();
+            bool want_quit = false;
+
+            if (engine_input_was_lmb_pressed()) {
+                float mx = engine_input_get_hud_mouse_x();
+                float my = engine_input_get_hud_mouse_y();
+                if (engine_input_point_in_rect(mx, my,
+                        HUD_BTN_RESTART_X, HUD_BTN_RESTART_Y, HUD_BTN_RESTART_W, HUD_BTN_RESTART_H)) {
+                    want_restart = true;
+                } else if (engine_input_point_in_rect(mx, my,
+                        HUD_BTN_QUIT_X, HUD_BTN_QUIT_Y, HUD_BTN_QUIT_W, HUD_BTN_QUIT_H)) {
+                    want_quit = true;
+                }
+            }
+
+            if (want_quit) {
+                state->running = false;
+                break;
+            }
+            if (want_restart) {
+                state->elapsed_time = 0.0f;
+                state->combat.time_scale = 1.0f;
+                s_plat.cam_orbit_yaw = 0.0f;
+                state->camera.position = (Vec3){0.0f, 3.1f, 7.5f};
+                state->camera.target = (Vec3){0.0f, 1.45f, 0.0f};
+                character_lubu_init(&state->player);
+                combat_init(state);
+            }
         }
 
         QueryPerformanceCounter(&cur_cnt);

@@ -7,11 +7,17 @@ typedef struct {
     bool prev_keys[256];
     bool lmb;
     bool prev_lmb;
+    bool lmb_clicked_event;
     bool rmb;
     bool prev_rmb;
+    bool async_r;
+    bool prev_async_r;
     int last_mouse_x;
+    int last_mouse_y;
     bool has_mouse_pos;
     float mouse_dx;
+    float hud_mouse_x;
+    float hud_mouse_y;
 } InputState;
 
 static InputState s_in;
@@ -23,8 +29,24 @@ void engine_input_init(void) {
 void engine_input_begin_frame(void) {
     memcpy(s_in.prev_keys, s_in.keys, sizeof(s_in.keys));
     s_in.prev_lmb = s_in.lmb;
+    s_in.lmb_clicked_event = false;
     s_in.prev_rmb = s_in.rmb;
+    s_in.prev_async_r = s_in.async_r;
     s_in.mouse_dx = 0.0f;
+}
+
+void engine_input_poll_async(HWND hwnd, int win_w, int win_h) {
+    bool focused = (hwnd != NULL && GetForegroundWindow() == hwnd);
+    /* Physical key polling bypasses Chinese IME VK_PROCESSKEY swallowing 'R' */
+    s_in.async_r = focused && ((GetAsyncKeyState('R') & 0x8000) != 0);
+
+    if (hwnd != NULL && win_w > 0 && win_h > 0) {
+        POINT pt;
+        if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
+            s_in.hud_mouse_x = (float)pt.x * (1920.0f / (float)win_w);
+            s_in.hud_mouse_y = (float)pt.y * (1080.0f / (float)win_h);
+        }
+    }
 }
 
 bool engine_input_handle_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, LRESULT *out_res) {
@@ -42,6 +64,7 @@ bool engine_input_handle_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             return true;
         case WM_LBUTTONDOWN:
             s_in.lmb = true;
+            s_in.lmb_clicked_event = true;
             *out_res = 0;
             return true;
         case WM_LBUTTONUP:
@@ -58,10 +81,12 @@ bool engine_input_handle_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             return true;
         case WM_MOUSEMOVE: {
             int mx = (int)(short)LOWORD(lparam);
+            int my = (int)(short)HIWORD(lparam);
             if (s_in.has_mouse_pos) {
                 s_in.mouse_dx += (float)(mx - s_in.last_mouse_x);
             }
             s_in.last_mouse_x = mx;
+            s_in.last_mouse_y = my;
             s_in.has_mouse_pos = true;
             *out_res = 0;
             return true;
@@ -70,6 +95,7 @@ bool engine_input_handle_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             memset(s_in.keys, 0, sizeof(s_in.keys));
             s_in.lmb = false;
             s_in.rmb = false;
+            s_in.async_r = false;
             s_in.has_mouse_pos = false;
             *out_res = 0;
             return true;
@@ -104,12 +130,20 @@ float engine_input_get_mouse_dx(void) {
     return s_in.mouse_dx;
 }
 
+float engine_input_get_hud_mouse_x(void) {
+    return s_in.hud_mouse_x;
+}
+
+float engine_input_get_hud_mouse_y(void) {
+    return s_in.hud_mouse_y;
+}
+
 bool engine_input_is_lmb_down(void) {
     return s_in.lmb;
 }
 
 bool engine_input_was_lmb_pressed(void) {
-    return s_in.lmb && !s_in.prev_lmb;
+    return s_in.lmb_clicked_event || (s_in.lmb && !s_in.prev_lmb);
 }
 
 bool engine_input_is_rmb_down(void) {
@@ -134,7 +168,8 @@ bool engine_input_was_toggle_record_pressed(void) {
 }
 
 bool engine_input_was_restart_pressed(void) {
-    return s_in.keys['R'] && !s_in.prev_keys['R'];
+    return (s_in.keys['R'] && !s_in.prev_keys['R']) ||
+           (s_in.async_r && !s_in.prev_async_r);
 }
 
 bool engine_input_was_quit_pressed(void) {
