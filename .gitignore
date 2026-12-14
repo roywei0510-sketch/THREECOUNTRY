@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+bin/
+dist/
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.pdb
+
+# Video output
+*.mp4
+*.avi
+*.mkv
+
+# IDE / Editor
+.vs/
+.vscode/
+*.user
+*.suo

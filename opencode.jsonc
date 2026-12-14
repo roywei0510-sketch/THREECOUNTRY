@@ -1,0 +1,115 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "agilab": {
+      "name": "AGILAB",
+      "env": [
+        "AGILAB_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://vllm-lm.spkuan.cc/v1"
+      },
+      "models": {
+        "local-35b": {
+          "name": "local-35b",
+          "reasoning": true,
+          "interleaved": {
+            "field": "reasoning_content"
+          },
+          "cost": {
+            "input": 0,
+            "output": 0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "body": {
+            "temperature": 1,
+            "top_p": 0.95,
+            "top_k": 20
+          },
+          "variants": [
+            {
+              "id": "plan",
+              "body": {
+                "temperature": 1,
+                "top_p": 0.95,
+                "top_k": 20
+              }
+            },
+            {
+              "id": "build",
+              "body": {
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 20
+              }
+            }
+          ],
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "permissions": [
+    {
+      "action": "shell",
+      "resource": "*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git push*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git merge*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git -C * merge*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git push --force*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git push -f*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git push * --force*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git push * -f*",
+      "effect": "deny"
+    }
+  ],
+  "agents": {
+    "plan": {
+      "model": "agilab/local-35b#plan"
+    },
+    "build": {
+      "model": "agilab/local-35b#build"
+    }
+  }
+}
