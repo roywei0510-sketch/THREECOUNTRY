@@ -38,7 +38,7 @@
 #define MAX_SHOCKWAVES 20
 
 /* Batched geometry buffer capacities */
-#define ENEMY_VERTS_PER_UNIT 132
+#define ENEMY_VERTS_PER_UNIT 2600
 #define MAX_ENEMY_BATCH_VERTS (MAX_ENEMIES * ENEMY_VERTS_PER_UNIT)
 #define SHADOW_SEGMENTS 8
 #define MAX_SHADOW_BATCH_VERTS (MAX_ENEMIES * SHADOW_SEGMENTS * 3)
@@ -118,6 +118,7 @@ typedef struct {
 typedef struct {
     float x, y, z;
     float nx, ny, nz;
+    float u, v;
     float r, g, b, a;
 } LitBatchVertex;
 
@@ -1535,107 +1536,704 @@ static void update_vfx(float dt) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Batched Geometry Builders for OpenGL Rendering                             */
+/* Procedural Realistic Soldier Texture Atlas & Welded Human Anatomy Builder  */
 /* -------------------------------------------------------------------------- */
 
-static Vec3 transform_enemy_point(const EnemyState *e, float lx, float ly, float lz) {
-    /* Apply tumble rotation (X, Z) then yaw (Y), then translate */
-    float cx = cosf(e->rotation.x);
-    float sx = sinf(e->rotation.x);
-    float y1 = ly * cx - lz * sx;
-    float z1 = ly * sx + lz * cx;
-    float x1 = lx;
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
 
-    float cz = cosf(e->rotation.z);
-    float sz = sinf(e->rotation.z);
-    float x2 = x1 * cz - y1 * sz;
-    float y2 = x1 * sz + y1 * cz;
-    float z2 = z1;
+#define SOLDIER_ATLAS_W 512
+#define SOLDIER_ATLAS_H 512
 
-    float total_yaw = e->yaw + e->rotation.y;
-    float cy = cosf(total_yaw);
-    float sy = sinf(total_yaw);
+static GLuint s_soldier_tex = 0;
+static bool s_soldier_tex_ready = false;
+static bool s_soldier_atlas_baked = false;
+static uint8_t s_soldier_pixels[SOLDIER_ATLAS_W * SOLDIER_ATLAS_H * 4];
 
-    Vec3 out;
-    out.x = e->position.x + (x2 * cy + z2 * sy);
-    out.y = e->position.y + y2;
-    out.z = e->position.z + (-x2 * sy + z2 * cy);
-    return out;
+static float sol_hash2(int x, int y) {
+    uint32_t h = (uint32_t)(x * 374761393 + y * 668265263);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= (h >> 16);
+    return (float)(h & 0xFFFFu) / 65535.0f;
 }
 
-static Vec3 transform_enemy_normal(const EnemyState *e, float nx, float ny, float nz) {
-    float cx = cosf(e->rotation.x);
-    float sx = sinf(e->rotation.x);
-    float y1 = ny * cx - nz * sx;
-    float z1 = ny * sx + nz * cx;
-    float x1 = nx;
-
-    float cz = cosf(e->rotation.z);
-    float sz = sinf(e->rotation.z);
-    float x2 = x1 * cz - y1 * sz;
-    float y2 = x1 * sz + y1 * cz;
-    float z2 = z1;
-
-    float total_yaw = e->yaw + e->rotation.y;
-    float cy = cosf(total_yaw);
-    float sy = sinf(total_yaw);
-
-    Vec3 out;
-    out.x = x2 * cy + z2 * sy;
-    out.y = y2;
-    out.z = -x2 * sy + z2 * cy;
-    return out;
+static float sol_vnoise(float x, float y) {
+    int ix = (int)floorf(x), iy = (int)floorf(y);
+    float fx = x - (float)ix, fy = y - (float)iy;
+    float ux = fx * fx * (3.0f - 2.0f * fx);
+    float uy = fy * fy * (3.0f - 2.0f * fy);
+    float a = sol_hash2(ix, iy), b = sol_hash2(ix + 1, iy);
+    float c = sol_hash2(ix, iy + 1), d = sol_hash2(ix + 1, iy + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
 }
 
-static void push_lit_tri(int *count, int max_verts,
-                         Vec3 a, Vec3 b, Vec3 c, Vec3 n,
-                         float r, float g, float bl, float al) {
+static float sol_fbm(float x, float y) {
+    return 0.55f * sol_vnoise(x, y) + 0.30f * sol_vnoise(x * 2.1f, y * 2.1f) + 0.15f * sol_vnoise(x * 4.2f, y * 4.2f);
+}
+
+static float sol_smooth01(float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void sol_put_px(int x, int y, float r, float g, float b) {
+    if (x < 0 || x >= SOLDIER_ATLAS_W || y < 0 || y >= SOLDIER_ATLAS_H) return;
+    size_t idx = ((size_t)y * SOLDIER_ATLAS_W + (size_t)x) * 4u;
+    s_soldier_pixels[idx + 0] = (uint8_t)(clampf(r, 0.0f, 1.0f) * 255.0f);
+    s_soldier_pixels[idx + 1] = (uint8_t)(clampf(g, 0.0f, 1.0f) * 255.0f);
+    s_soldier_pixels[idx + 2] = (uint8_t)(clampf(b, 0.0f, 1.0f) * 255.0f);
+    s_soldier_pixels[idx + 3] = 255u;
+}
+
+static void ensure_soldier_atlas(void) {
+    if (!s_soldier_atlas_baked) {
+        /* 1. 撌虫? (0..255, 0..255)嚗神撖行慰頠ㄚ?萎?摰?憿?蝝?蝜??寥?嚗◢暺?擃?*/
+        for (int y = 0; y < 256; ++y) {
+            float v = (float)y / 255.0f;
+            for (int x = 0; x < 256; ++x) {
+                float u = (float)x / 255.0f; /* u=0.5 ?箸迤??(+Z) */
+                float dx = (u - 0.5f) * 2.0f;
+                float adx = fabsf(dx);
+                float grain = sol_fbm(u * 44.0f, v * 44.0f) * 0.05f - 0.025f;
+
+                float r = 0.73f + grain - 0.08f * adx * adx;
+                float g = 0.54f + grain * 0.8f - 0.07f * adx * adx;
+                float b = 0.43f + grain * 0.6f - 0.05f * adx * adx;
+
+                if (v < 0.23f) {
+                    float sh = sol_smooth01((0.23f - v) / 0.14f) * 0.22f;
+                    r -= sh; g -= sh * 0.9f; b -= sh * 0.8f;
+                }
+
+                /* 曌餅??蔣?撒蝧?*/
+                float bridge = expf(-(dx * dx / 0.0024f + (v - 0.50f) * (v - 0.50f) / 0.013f));
+                r += bridge * 0.08f; g += bridge * 0.07f; b += bridge * 0.06f;
+                float nostril = expf(-((adx - 0.036f) * (adx - 0.036f) / 0.00045f + (v - 0.42f) * (v - 0.42f) / 0.0005f));
+                r *= (1.0f - 0.58f * nostril); g *= (1.0f - 0.62f * nostril); b *= (1.0f - 0.62f * nostril);
+
+                /* ?潛版?神撖阡???*/
+                float socket = expf(-((adx - 0.155f) * (adx - 0.155f) / 0.006f + (v - 0.565f) * (v - 0.565f) / 0.0025f));
+                r -= socket * 0.15f; g -= socket * 0.14f; b -= socket * 0.12f;
+
+                float ex = (adx - 0.155f) / 0.064f;
+                float ey = (v - 0.564f) / 0.022f;
+                float ed = ex * ex + ey * ey;
+                if (ed < 1.0f) {
+                    float m = sol_smooth01((1.0f - ed) * 3.0f);
+                    float sr = 0.84f, sg = 0.81f, sb = 0.78f;
+                    float ix = (adx - 0.150f) / 0.031f;
+                    float iy = (v - 0.566f) / 0.020f;
+                    if (ix * ix + iy * iy < 1.0f) {
+                        sr = 0.12f; sg = 0.08f; sb = 0.06f;
+                        float hl = expf(-((adx - 0.140f) * (adx - 0.140f) / 0.00008f + (v - 0.573f) * (v - 0.573f) / 0.00008f));
+                        sr += hl * 0.75f; sg += hl * 0.75f; sb += hl * 0.75f;
+                    }
+                    if (ey > 0.42f) { sr *= 0.35f; sg *= 0.30f; sb *= 0.28f; }
+                    r = r * (1.0f - m) + sr * m;
+                    g = g * (1.0f - m) + sg * m;
+                    b = b * (1.0f - m) + sb * m;
+                }
+
+                /* ?芰瘥?撌血??嚗??憛? */
+                float bx = adx - 0.068f;
+                if (bx > -0.015f && bx < 0.19f) {
+                    float by = 0.605f + bx * 0.14f - bx * bx * 0.25f;
+                    float bw = 0.017f * (1.0f - clampf(bx / 0.20f, 0.0f, 1.0f) * 0.6f);
+                    float bd = fabsf(v - by) / fmaxf(0.003f, bw);
+                    if (bd < 1.25f) {
+                        float bm = sol_smooth01(1.25f - bd) * sol_smooth01((bx + 0.015f) / 0.025f);
+                        r = r * (1.0f - bm * 0.85f) + 0.07f * bm;
+                        g = g * (1.0f - bm * 0.85f) + 0.06f * bm;
+                        b = b * (1.0f - bm * 0.85f) + 0.06f * bm;
+                    }
+                }
+
+                /* ?游???撌游凝擛腦 */
+                if (adx < 0.092f && v > 0.31f && v < 0.37f) {
+                    float lx = adx / 0.092f;
+                    float lm = sol_smooth01(1.0f - lx * lx) * expf(-(v - 0.34f) * (v - 0.34f) / 0.00035f);
+                    float seam = expf(-(v - 0.34f) * (v - 0.34f) / 0.00003f);
+                    r = r * (1.0f - lm * 0.75f) + (0.52f - 0.28f * seam) * lm * 0.75f;
+                    g = g * (1.0f - lm * 0.75f) + (0.32f - 0.20f * seam) * lm * 0.75f;
+                    b = b * (1.0f - lm * 0.75f) + (0.28f - 0.18f * seam) * lm * 0.75f;
+                }
+                if (v > 0.22f && v < 0.38f && adx < 0.34f) {
+                    float st = sol_smooth01(1.0f - adx / 0.34f) * sol_vnoise(u * 130.0f, v * 130.0f) * 0.10f;
+                    r -= st; g -= st * 0.9f; b -= st * 0.8f;
+                }
+
+                /* ?拚洽???阡?擃?*/
+                if (adx > 0.43f && v > 0.32f) {
+                    float st = sol_fbm(u * 80.0f, v * 22.0f);
+                    r = 0.07f + 0.05f * st; g = 0.06f + 0.04f * st; b = 0.07f + 0.05f * st;
+                }
+
+                /* 憿?蝝?蝜??寥??剖葆嚗: 0.67..0.77嚗?*/
+                if (v >= 0.67f && v <= 0.77f) {
+                    float wv = 0.04f * sinf(u * 180.0f) * cosf(v * 220.0f);
+                    float edge_ao = sol_smooth01((v - 0.67f) / 0.018f) * sol_smooth01((0.77f - v) / 0.018f);
+                    r = (0.48f + wv) * (0.55f + 0.45f * edge_ao);
+                    g = (0.19f + wv * 0.5f) * (0.55f + 0.45f * edge_ao);
+                    b = (0.15f + wv * 0.4f) * (0.55f + 0.45f * edge_ao);
+                } else if (v > 0.77f) {
+                    /* ?剝??垣?楛暺???*/
+                    float st = sol_fbm(u * 90.0f, v * 28.0f);
+                    r = 0.07f + 0.06f * st; g = 0.06f + 0.05f * st; b = 0.07f + 0.06f * st;
+                }
+
+                sol_put_px(x, y, r, g, b);
+            }
+        }
+
+        /* 2. ?喃? (256..511, 0..255)嚗神撖衣?璉??株?莎??蝡?頠葦?拍??蝝?摮?????楠??嚗?*/
+        for (int y = 0; y < 256; ++y) {
+            float v = (float)y / 255.0f;
+            for (int x = 0; x < 256; ++x) {
+                float u = (float)x / 255.0f; /* u=0.5 ?箄?脫迤銝剖亢 */
+                float hide = sol_fbm(u * 36.0f, v * 36.0f) * 0.10f - 0.05f;
+                float micro = sol_vnoise(u * 120.0f, v * 120.0f) * 0.04f;
+
+                float base_r = 0.43f + hide + micro;
+                float base_g = 0.21f + hide * 0.55f + micro * 0.5f;
+                float base_b = 0.15f + hide * 0.40f + micro * 0.4f;
+
+                /* ?蝡?頠葦?拍?筑??瘛梁葦 AO嚗??典??????詨??拙?霅瑁?桃嚗?*/
+                float adx = fabsf(u - 0.5f);
+                float px_d = (adx - 0.135f) / 0.105f;
+                float py_d = (v - 0.64f) / 0.21f;
+                float box_d = fmaxf(fabsf(px_d), fabsf(py_d));
+                if (box_d < 1.05f && box_d > 0.86f) {
+                    /* 瘛梯?桅蝮怎?皞局 */
+                    base_r *= 0.48f; base_g *= 0.45f; base_b *= 0.45f;
+                } else if (box_d <= 0.86f) {
+                    /* ?貊?凝?賊???*/
+                    float dome = (1.0f - box_d * box_d * 0.65f);
+                    base_r *= (0.95f + 0.22f * dome);
+                    base_g *= (0.95f + 0.20f * dome);
+                    base_b *= (0.95f + 0.18f * dome);
+                }
+
+                /* 銝璈怠?撅斤??桃蝮怎??????*/
+                if (v < 0.38f) {
+                    float band = fmodf(v * 8.0f, 1.0f);
+                    float seam = sol_smooth01(band / 0.16f);
+                    base_r *= (0.62f + 0.38f * seam);
+                    base_g *= (0.62f + 0.38f * seam);
+                    base_b *= (0.62f + 0.38f * seam);
+                }
+
+                /* ??桅?園??????蝬?*/
+                float rx = fmodf(u * 10.0f, 1.0f) - 0.5f;
+                float ry = fmodf(v * 10.0f, 1.0f) - 0.5f;
+                if ((v < 0.08f || v > 0.92f || fabs(adx - 0.25f) < 0.04f) && (rx * rx + ry * ry < 0.025f)) {
+                    base_r = 0.58f; base_g = 0.45f; base_b = 0.26f;
+                }
+
+                sol_put_px(256 + x, y, base_r, base_g, base_b);
+            }
+        }
+
+        /* 3. 撌虫? (0..255, 256..511)嚗???(y:0..127) 蝐喟蝎獄撣﹝蝜?嚗???(y:128..255) 瘛梁???啗仆撣介 */
+        for (int y = 0; y < 128; ++y) {
+            float v = (float)y / 127.0f;
+            for (int x = 0; x < 256; ++x) {
+                float u = (float)x / 255.0f;
+                float weave = 0.035f * (sinf(u * 210.0f) + cosf(v * 210.0f));
+                float fold = 0.84f + 0.16f * sinf(u * 26.0f + sol_fbm(u * 8.0f, v * 8.0f) * 3.0f);
+                float dirt = 0.85f + 0.15f * v;
+                float c = (0.62f + weave) * fold * dirt;
+                sol_put_px(x, 256 + y, c * 1.02f, c * 0.98f, c * 0.89f);
+            }
+        }
+        for (int y = 128; y < 256; ++y) {
+            float v = (float)(y - 128) / 127.0f;
+            for (int x = 0; x < 256; ++x) {
+                float u = (float)x / 255.0f;
+                float weave = 0.02f * sinf(u * 190.0f) * cosf(v * 190.0f);
+                float fold = 0.78f + 0.22f * cosf(u * 22.0f + sol_fbm(u * 6.0f, v * 6.0f) * 2.5f);
+                float c = (0.22f + weave) * fold;
+                sol_put_px(x, 256 + y, c * 0.94f, c * 0.97f, c * 1.08f);
+            }
+        }
+
+        /* 4. ?喃? (256..511, 256..511)嚗?
+         * y:0..85   -> 蝝?鈭文?蝥?蝬?風????
+         * y:86..170 -> 暺撖祈撣嗉?甇?葉?耦?日瘚桅??唳
+         * y:171..255-> 撖??銵瑽賢?瑽?蝝?*/
+        for (int y = 0; y < 86; ++y) {
+            float v = (float)y / 85.0f;
+            for (int x = 0; x < 256; ++x) {
+                float u = (float)x / 255.0f;
+                float wrap1 = fabsf(sinf((u * 3.0f + v * 5.0f) * COMBAT_PI));
+                float wrap2 = fabsf(sinf((u * 3.0f - v * 5.0f) * COMBAT_PI));
+                float band = 0.62f + 0.38f * fmaxf(wrap1, wrap2);
+                float hide = sol_fbm(u * 30.0f, v * 30.0f) * 0.08f;
+                sol_put_px(256 + x, 256 + y, (0.42f + hide) * band, (0.20f + hide * 0.5f) * band, (0.15f + hide * 0.4f) * band);
+            }
+        }
+        for (int y = 86; y < 171; ++y) {
+            float v = (float)(y - 86) / 84.0f;
+            for (int x = 0; x < 256; ++x) {
+                float u = (float)x / 255.0f;
+                float edge = sol_smooth01(v / 0.12f) * sol_smooth01((1.0f - v) / 0.12f);
+                float r = 0.14f * (0.6f + 0.4f * edge);
+                float g = 0.14f * (0.6f + 0.4f * edge);
+                float b = 0.15f * (0.6f + 0.4f * edge);
+
+                /* 甇?葉憭格迤?耦?日嚗??撣嗅????鋆??撅?瘥? 8.5x嚗蝙蝡?銝??暹迤?? */
+                float dx = (u - 0.5f) * 8.5f;
+                float dy = (v - 0.5f) * 1.15f;
+                float d = sqrtf(dx * dx + dy * dy);
+                if (d < 0.42f) {
+                    float rim = (d > 0.30f) ? 1.15f : (0.78f + 0.35f * (1.0f - d / 0.30f));
+                    r = 0.38f * rim; g = 0.35f * rim; b = 0.31f * rim;
+                }
+                sol_put_px(256 + x, 256 + y, r, g, b);
+            }
+        }
+        for (int y = 171; y < 256; ++y) {
+            float v = (float)(y - 171) / 84.0f;
+            for (int x = 0; x < 256; ++x) {
+                float u = (float)x / 255.0f;
+                float gr = sol_fbm(u * 40.0f, v * 100.0f) * 0.06f;
+                float st = (u < 0.30f) ? (0.48f + 0.28f * (u / 0.30f)) : (0.78f + 0.18f * sol_smooth01((u - 0.6f) / 0.4f));
+                float s = clampf(st + gr, 0.0f, 1.0f);
+                sol_put_px(256 + x, 256 + y, s * 0.90f, s * 0.93f, s * 0.98f);
+            }
+        }
+
+        s_soldier_atlas_baked = true;
+    }
+
+    if (!s_soldier_tex_ready && wglGetCurrentContext() != NULL) {
+        glGenTextures(1, &s_soldier_tex);
+        glBindTexture(GL_TEXTURE_2D, s_soldier_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SOLDIER_ATLAS_W, SOLDIER_ATLAS_H, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, s_soldier_pixels);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        s_soldier_tex_ready = true;
+    }
+}
+
+typedef struct {
+    float m[9];
+    float tx, ty, tz;
+} EnemyXform;
+
+typedef struct {
+    float cx, y, cz;
+    float rx, rz;
+    float nose_or_pec; /* >0 ?貉?韏瑚?, <0 ?曌餅?蝒絲 */
+    float u0, u1, v_uv;
+} SolRing;
+
+static const float k_ring10[11][2] = {
+    { 1.000000f,  0.000000f}, { 0.809017f,  0.587785f},
+    { 0.309017f,  0.951057f}, {-0.309017f,  0.951057f},
+    {-0.809017f,  0.587785f}, {-1.000000f,  0.000000f},
+    {-0.809017f, -0.587785f}, {-0.309017f, -0.951057f},
+    { 0.309017f, -0.951057f}, { 0.809017f, -0.587785f},
+    { 1.000000f,  0.000000f}
+};
+
+static const float k_ring8[9][2] = {
+    { 1.000000f,  0.000000f}, { 0.707107f,  0.707107f},
+    { 0.000000f,  1.000000f}, {-0.707107f,  0.707107f},
+    {-1.000000f,  0.000000f}, {-0.707107f, -0.707107f},
+    { 0.000000f, -1.000000f}, { 0.707107f, -0.707107f},
+    { 1.000000f,  0.000000f}
+};
+
+static EnemyXform make_enemy_xform(const EnemyState *e) {
+    float cx = cosf(e->rotation.x), sx = sinf(e->rotation.x);
+    float cz = cosf(e->rotation.z), sz = sinf(e->rotation.z);
+    float yaw = e->yaw + e->rotation.y;
+    float cy = cosf(yaw), sy = sinf(yaw);
+
+    EnemyXform xf;
+    xf.m[0] = cy * cz;
+    xf.m[1] = -cy * sz * cx + sy * sx;
+    xf.m[2] =  cy * sz * sx + sy * cx;
+    xf.m[3] = sz;
+    xf.m[4] = cz * cx;
+    xf.m[5] = -cz * sx;
+    xf.m[6] = -sy * cz;
+    xf.m[7] =  sy * sz * cx + cy * sx;
+    xf.m[8] = -sy * sz * sx + cy * cx;
+    xf.tx = e->position.x;
+    xf.ty = e->position.y;
+    xf.tz = e->position.z;
+    return xf;
+}
+
+static Vec3 xf_point(const EnemyXform *xf, float lx, float ly, float lz) {
+    Vec3 o;
+    o.x = xf->tx + xf->m[0] * lx + xf->m[1] * ly + xf->m[2] * lz;
+    o.y = xf->ty + xf->m[3] * lx + xf->m[4] * ly + xf->m[5] * lz;
+    o.z = xf->tz + xf->m[6] * lx + xf->m[7] * ly + xf->m[8] * lz;
+    return o;
+}
+
+static Vec3 xf_normal(const EnemyXform *xf, float nx, float ny, float nz) {
+    float len = sqrtf(nx * nx + ny * ny + nz * nz);
+    if (len > 1e-5f) {
+        float inv = 1.0f / len;
+        nx *= inv; ny *= inv; nz *= inv;
+    }
+    Vec3 o;
+    o.x = xf->m[0] * nx + xf->m[1] * ny + xf->m[2] * nz;
+    o.y = xf->m[3] * nx + xf->m[4] * ny + xf->m[5] * nz;
+    o.z = xf->m[6] * nx + xf->m[7] * ny + xf->m[8] * nz;
+    return o;
+}
+
+static void push_tex_tri(
+    int *count, int max_verts,
+    Vec3 p0, Vec3 n0, float u0, float v0,
+    Vec3 p1, Vec3 n1, float u1, float v1,
+    Vec3 p2, Vec3 n2, float u2, float v2,
+    float r, float g, float b, float a
+) {
     if (*count + 3 > max_verts) return;
     LitBatchVertex *v = &g_ctx.enemy_verts[*count];
-    v[0] = (LitBatchVertex){a.x, a.y, a.z, n.x, n.y, n.z, r, g, bl, al};
-    v[1] = (LitBatchVertex){b.x, b.y, b.z, n.x, n.y, n.z, r, g, bl, al};
-    v[2] = (LitBatchVertex){c.x, c.y, c.z, n.x, n.y, n.z, r, g, bl, al};
+    v[0] = (LitBatchVertex){p0.x, p0.y, p0.z, n0.x, n0.y, n0.z, u0, v0, r, g, b, a};
+    v[1] = (LitBatchVertex){p1.x, p1.y, p1.z, n1.x, n1.y, n1.z, u1, v1, r, g, b, a};
+    v[2] = (LitBatchVertex){p2.x, p2.y, p2.z, n2.x, n2.y, n2.z, u2, v2, r, g, b, a};
     *count += 3;
 }
 
-static void push_enemy_box(int *count, const EnemyState *e,
-                           float x0, float y0, float z0,
-                           float x1, float y1, float z1,
-                           float r, float g, float b, float a) {
-    Vec3 p000 = transform_enemy_point(e, x0, y0, z0);
-    Vec3 p100 = transform_enemy_point(e, x1, y0, z0);
-    Vec3 p110 = transform_enemy_point(e, x1, y1, z0);
-    Vec3 p010 = transform_enemy_point(e, x0, y1, z0);
-    Vec3 p001 = transform_enemy_point(e, x0, y0, z1);
-    Vec3 p101 = transform_enemy_point(e, x1, y0, z1);
-    Vec3 p111 = transform_enemy_point(e, x1, y1, z1);
-    Vec3 p011 = transform_enemy_point(e, x0, y1, z1);
+/* ????撟單?鈭粹?蝬脫嚗?菜迤?Ｘ? +Z嚗 s = +1 撠???/?貊鞎澆?甇?葉 u_mid嚗?*/
+static void push_welded_chain(
+    int *count, const EnemyXform *xf,
+    const SolRing *rings, int rcount, int segs,
+    bool cylindrical_uv,
+    float tr, float tg, float tb, float alpha
+) {
+    const float (*tab)[2] = (segs == 10) ? k_ring10 : k_ring8;
+    Vec3 pos[10][11];
+    Vec3 nor[10][11];
+    if (rcount < 2 || rcount > 10) return;
 
-    Vec3 nf = transform_enemy_normal(e, 0.0f, 0.0f, 1.0f);
-    Vec3 nb = transform_enemy_normal(e, 0.0f, 0.0f, -1.0f);
-    Vec3 nl = transform_enemy_normal(e, -1.0f, 0.0f, 0.0f);
-    Vec3 nr = transform_enemy_normal(e, 1.0f, 0.0f, 0.0f);
-    Vec3 nu = transform_enemy_normal(e, 0.0f, 1.0f, 0.0f);
-    Vec3 nd = transform_enemy_normal(e, 0.0f, -1.0f, 0.0f);
+    for (int r = 0; r < rcount; ++r) {
+        for (int i = 0; i <= segs; ++i) {
+            float c = tab[i][0]; /* +X 撌???*/
+            float s = tab[i][1]; /* +Z 甇??/? */
+            float rx = rings[r].rx;
+            float rz = rings[r].rz;
+            if (rings[r].nose_or_pec > 0.0f) {
+                float front = fmaxf(0.0f, s);
+                rz += front * front * 0.016f * rings[r].nose_or_pec;
+            } else if (rings[r].nose_or_pec < 0.0f) {
+                float front = fmaxf(0.0f, s);
+                rz += powf(front, 6.0f) * expf(-c * c * 18.0f) * 0.020f * (-rings[r].nose_or_pec);
+            }
+            pos[r][i] = xf_point(xf, rings[r].cx + c * rx, rings[r].y, rings[r].cz + s * rz);
+        }
+    }
 
-    /* Front (+Z) */
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p001, p101, p111, nf, r, g, b, a);
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p001, p111, p011, nf, r, g, b, a);
-    /* Back (-Z) */
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p100, p000, p010, nb, r, g, b, a);
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p100, p010, p110, nb, r, g, b, a);
-    /* Left (-X) */
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p000, p001, p011, nl, r, g, b, a);
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p000, p011, p010, nl, r, g, b, a);
-    /* Right (+X) */
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p101, p100, p110, nr, r, g, b, a);
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p101, p110, p111, nr, r, g, b, a);
-    /* Top (+Y) */
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p011, p111, p110, nu, r * 1.1f, g * 1.1f, b * 1.1f, a);
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p011, p110, p010, nu, r * 1.1f, g * 1.1f, b * 1.1f, a);
-    /* Bottom (-Y) */
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p000, p100, p101, nd, r * 0.7f, g * 0.7f, b * 0.7f, a);
-    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p000, p101, p001, nd, r * 0.7f, g * 0.7f, b * 0.7f, a);
+    for (int r = 0; r < rcount; ++r) {
+        int rp = (r > 0) ? (r - 1) : 0;
+        int rn = (r + 1 < rcount) ? (r + 1) : (rcount - 1);
+        for (int i = 0; i < segs; ++i) {
+            int ip = (i + segs - 1) % segs;
+            int in = (i + 1) % segs;
+            Vec3 t = {pos[r][in].x - pos[r][ip].x, pos[r][in].y - pos[r][ip].y, pos[r][in].z - pos[r][ip].z};
+            Vec3 v = {pos[rn][i].x - pos[rp][i].x, pos[rn][i].y - pos[rp][i].y, pos[rn][i].z - pos[rp][i].z};
+            /* 憭? V x T ?? */
+            Vec3 n = {
+                v.y * t.z - v.z * t.y,
+                v.z * t.x - v.x * t.z,
+                v.x * t.y - v.y * t.x
+            };
+            float l = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
+            if (l > 1e-6f) { n.x /= l; n.y /= l; n.z /= l; }
+            nor[r][i] = n;
+        }
+        nor[r][segs] = nor[r][0];
+    }
+
+    for (int r = 0; r < rcount - 1; ++r) {
+        for (int i = 0; i < segs; ++i) {
+            float f0 = (float)i / (float)segs;
+            float f1 = (float)(i + 1) / (float)segs;
+            float u_a, u_b;
+            if (cylindrical_uv) {
+                /* tab[i]: s = sin(2*pi*f), 甇? +Z ??f = 0.25 -> 撠?鞎澆?銝剖亢 0.5嚗?撌血撟單?撅??∠蝮?*/
+                float d0 = f0 - 0.25f;
+                if (d0 >  0.5f) d0 -= 1.0f;
+                if (d0 < -0.5f) d0 += 1.0f;
+                float d1 = f1 - 0.25f;
+                if (d1 >  0.5f) d1 -= 1.0f;
+                if (d1 < -0.5f) d1 += 1.0f;
+                if (fabsf(d1 - d0) > 0.5f) {
+                    d1 = (d0 > 0.0f) ? 0.5f : -0.5f;
+                }
+                u_a = rings[r].u0 + (rings[r].u1 - rings[r].u0) * clampf(0.5f + d0, 0.0f, 1.0f);
+                u_b = rings[r].u0 + (rings[r].u1 - rings[r].u0) * clampf(0.5f + d1, 0.0f, 1.0f);
+            } else {
+                float w0 = 1.0f - fabsf(f0 * 2.0f - 1.0f);
+                float w1 = 1.0f - fabsf(f1 * 2.0f - 1.0f);
+                u_a = rings[r].u0 + (rings[r].u1 - rings[r].u0) * w0;
+                u_b = rings[r].u0 + (rings[r].u1 - rings[r].u0) * w1;
+            }
+
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS,
+                         pos[r][i],     nor[r][i],     u_a, rings[r].v_uv,
+                         pos[r][i + 1], nor[r][i + 1], u_b, rings[r].v_uv,
+                         pos[r + 1][i + 1], nor[r + 1][i + 1], u_b, rings[r + 1].v_uv,
+                         tr, tg, tb, alpha);
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS,
+                         pos[r][i],     nor[r][i],     u_a, rings[r].v_uv,
+                         pos[r + 1][i + 1], nor[r + 1][i + 1], u_b, rings[r + 1].v_uv,
+                         pos[r + 1][i], nor[r + 1][i], u_a, rings[r + 1].v_uv,
+                         tr, tg, tb, alpha);
+        }
+    }
+}
+
+/* ???祕???ａ?嚗?畾蛛?銴脰/銵??嚗?銝挾嚗???霅瑁?嚗?函??仿?蝭???像皛?蝺?雿??芰蝡票??憛?銝脰嚗?*/
+static void push_articulated_limb(
+    int *count, const EnemyXform *xf,
+    float root_x, float root_y, float root_z,
+    float abduct_rad,
+    float upper_len, float upper_pitch,
+    float lower_len, float lower_pitch,
+    const float r_profile[5],
+    float up_u0, float up_u1, float up_v0, float up_v1,
+    float lo_u0, float lo_u1, float lo_v0, float lo_v1,
+    float tr, float tg, float tb, float alpha,
+    float *out_end_x, float *out_end_y, float *out_end_z
+) {
+    float t_frac[5] = {0.0f, 0.52f, 1.0f, 1.52f, 2.0f};
+    float sa = sinf(abduct_rad), ca = cosf(abduct_rad);
+    float su = sinf(upper_pitch), cu = cosf(upper_pitch);
+    float sl = sinf(lower_pitch), cl = cosf(lower_pitch);
+
+    Vec3 dir_u = {sa * cu, -ca * cu, su};
+    Vec3 dir_l = {sa * cl, -ca * cl, sl};
+
+    Vec3 joint = {
+        root_x + dir_u.x * upper_len,
+        root_y + dir_u.y * upper_len,
+        root_z + dir_u.z * upper_len
+    };
+    Vec3 end_pt = {
+        joint.x + dir_l.x * lower_len,
+        joint.y + dir_l.y * lower_len,
+        joint.z + dir_l.z * lower_len
+    };
+    if (out_end_x) *out_end_x = end_pt.x;
+    if (out_end_y) *out_end_y = end_pt.y;
+    if (out_end_z) *out_end_z = end_pt.z;
+
+    Vec3 pos[5][9];
+    Vec3 nor[5][9];
+
+    for (int k = 0; k < 5; ++k) {
+        Vec3 c_pt, axis;
+        if (t_frac[k] <= 1.0f) {
+            float f = t_frac[k];
+            c_pt = (Vec3){root_x + dir_u.x * (upper_len * f),
+                          root_y + dir_u.y * (upper_len * f),
+                          root_z + dir_u.z * (upper_len * f)};
+            axis = (k == 2)
+                ? vec3_normalize((Vec3){dir_u.x + dir_l.x, dir_u.y + dir_l.y, dir_u.z + dir_l.z})
+                : dir_u;
+        } else {
+            float f = t_frac[k] - 1.0f;
+            c_pt = (Vec3){joint.x + dir_l.x * (lower_len * f),
+                          joint.y + dir_l.y * (lower_len * f),
+                          joint.z + dir_l.z * (lower_len * f)};
+            axis = dir_l;
+        }
+
+        Vec3 ref_x = {1.0f, 0.0f, 0.0f};
+        Vec3 fwd_v = vec3_normalize(vec3_cross(axis, ref_x));
+        Vec3 right_v = vec3_normalize(vec3_cross(fwd_v, axis));
+
+        float rad = r_profile[k];
+        for (int i = 0; i <= 8; ++i) {
+            float c = k_ring8[i][0], s = k_ring8[i][1];
+            float lx = c_pt.x + right_v.x * (c * rad) + fwd_v.x * (s * rad * 1.06f);
+            float ly = c_pt.y + right_v.y * (c * rad) + fwd_v.y * (s * rad * 1.06f);
+            float lz = c_pt.z + right_v.z * (c * rad) + fwd_v.z * (s * rad * 1.06f);
+            pos[k][i] = xf_point(xf, lx, ly, lz);
+
+            float nx = right_v.x * c + fwd_v.x * s;
+            float ny = right_v.y * c + fwd_v.y * s;
+            float nz = right_v.z * c + fwd_v.z * s;
+            nor[k][i] = xf_normal(xf, nx, ny, nz);
+        }
+    }
+
+    for (int k = 0; k < 4; ++k) {
+        bool is_upper = (k < 2);
+        float tu0 = is_upper ? up_u0 : lo_u0;
+        float tu1 = is_upper ? up_u1 : lo_u1;
+        float tv_a = is_upper ? lerpf(up_v0, up_v1, (float)k * 0.5f) : lerpf(lo_v0, lo_v1, (float)(k - 2) * 0.5f);
+        float tv_b = is_upper ? lerpf(up_v0, up_v1, (float)(k + 1) * 0.5f) : lerpf(lo_v0, lo_v1, (float)(k - 1) * 0.5f);
+
+        for (int i = 0; i < 8; ++i) {
+            float w0 = 1.0f - fabsf(((float)i / 8.0f) * 2.0f - 1.0f);
+            float w1 = 1.0f - fabsf(((float)(i + 1) / 8.0f) * 2.0f - 1.0f);
+            float ua = tu0 + (tu1 - tu0) * w0;
+            float ub = tu0 + (tu1 - tu0) * w1;
+
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS,
+                         pos[k][i],         nor[k][i],         ua, tv_a,
+                         pos[k][i + 1],     nor[k][i + 1],     ub, tv_a,
+                         pos[k + 1][i + 1], nor[k + 1][i + 1], ub, tv_b,
+                         tr, tg, tb, alpha);
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS,
+                         pos[k][i],         nor[k][i],         ua, tv_a,
+                         pos[k + 1][i + 1], nor[k + 1][i + 1], ub, tv_b,
+                         pos[k + 1][i],     nor[k + 1][i],     ua, tv_b,
+                         tr, tg, tb, alpha);
+        }
+    }
+}
+
+/* 鞎澆??航撘批漲?神撖行?Ｙ?脰?????蝝??拍???霅瑞??剜?莎? */
+static void push_textured_apron(
+    int *count, const EnemyXform *xf,
+    float y0, float y1,
+    float rx0, float rz0, float rx1, float rz1,
+    float ang_center, float ang_half,
+    float u0, float u1, float v0, float v1,
+    float tr, float tg, float tb, float alpha
+) {
+    Vec3 bp[6], tp[6], nr[6];
+    for (int i = 0; i <= 5; ++i) {
+        float f = (float)i / 5.0f;
+        float a = ang_center + (f - 0.5f) * (2.0f * ang_half);
+        float sa = sinf(a), ca = cosf(a);
+        bp[i] = xf_point(xf, sa * rx0, y0, ca * rz0);
+        tp[i] = xf_point(xf, sa * rx1, y1, ca * rz1);
+        nr[i] = xf_normal(xf, sa, 0.12f, ca);
+    }
+    for (int i = 0; i < 5; ++i) {
+        float ua = u0 + (u1 - u0) * ((float)i / 5.0f);
+        float ub = u0 + (u1 - u0) * ((float)(i + 1) / 5.0f);
+        push_tex_tri(count, MAX_ENEMY_BATCH_VERTS,
+                     bp[i], nr[i], ua, v0,
+                     bp[i + 1], nr[i + 1], ub, v0,
+                     tp[i + 1], nr[i + 1], ub, v1,
+                     tr, tg, tb, alpha);
+        push_tex_tri(count, MAX_ENEMY_BATCH_VERTS,
+                     bp[i], nr[i], ua, v0,
+                     tp[i + 1], nr[i + 1], ub, v1,
+                     tp[i], nr[i], ua, v1,
+                     tr, tg, tb, alpha);
+    }
+}
+
+/* 撖怠祕??銵瑽賡????⊥??萄嚗移皞???雿蔭瘝踵??∟遘?辣隡賂? */
+static void push_realistic_weapon(
+    int *count, const EnemyXform *xf,
+    float hx, float hy, float hz,
+    float pitch_rad, bool is_sword,
+    float tr, float tg, float tb, float alpha
+) {
+    /* 甇血?孵???嚗窒 (0, cos(pitch), sin(pitch)) ??銝?箏 */
+    float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
+    Vec3 axis = {0.0f, cp, sp};
+    Vec3 right_v = {1.0f, 0.0f, 0.0f};
+    Vec3 fwd_v = {0.0f, -sp, cp};
+
+    if (is_sword) {
+        /* 1. 蝥???嚗擐????撅蕉??? */
+        float seg_t[4] = {-0.14f, 0.02f, 0.03f, 0.065f};
+        float seg_rx[4] = {0.018f, 0.016f, 0.048f, 0.036f};
+        float seg_rz[4] = {0.018f, 0.016f, 0.020f, 0.016f};
+        for (int k = 0; k < 3; ++k) {
+            if (k == 1) continue;
+            float u0 = (k == 0) ? 0.55f : 0.72f;
+            float v_uv = (k == 0) ? 0.55f : 0.75f;
+            for (int i = 0; i < 6; ++i) {
+                float a0 = (COMBAT_TWO_PI * (float)i) / 6.0f;
+                float a1 = (COMBAT_TWO_PI * (float)(i + 1)) / 6.0f;
+                float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+                Vec3 p00 = xf_point(xf, hx + c0 * seg_rx[k], hy + axis.y * seg_t[k] + fwd_v.y * s0 * seg_rz[k], hz + axis.z * seg_t[k] + fwd_v.z * s0 * seg_rz[k]);
+                Vec3 p10 = xf_point(xf, hx + c1 * seg_rx[k], hy + axis.y * seg_t[k] + fwd_v.y * s1 * seg_rz[k], hz + axis.z * seg_t[k] + fwd_v.z * s1 * seg_rz[k]);
+                Vec3 p01 = xf_point(xf, hx + c0 * seg_rx[k + 1], hy + axis.y * seg_t[k + 1] + fwd_v.y * s0 * seg_rz[k + 1], hz + axis.z * seg_t[k + 1] + fwd_v.z * s0 * seg_rz[k + 1]);
+                Vec3 p11 = xf_point(xf, hx + c1 * seg_rx[k + 1], hy + axis.y * seg_t[k + 1] + fwd_v.y * s1 * seg_rz[k + 1], hz + axis.z * seg_t[k + 1] + fwd_v.z * s1 * seg_rz[k + 1]);
+                Vec3 n = xf_normal(xf, c0, fwd_v.y * s0, fwd_v.z * s0);
+                push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, p00, n, u0, v_uv, p10, n, u0 + 0.1f, v_uv, p11, n, u0 + 0.1f, v_uv + 0.05f, tr, tg, tb, alpha);
+                push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, p00, n, u0, v_uv, p11, n, u0 + 0.1f, v_uv + 0.05f, p01, n, u0, v_uv + 0.05f, tr, tg, tb, alpha);
+            }
+        }
+
+        /* 2. 撖怠祕銵瑽賢??潸敶ａ??慰???寥 -> ?澈?嗆? -> ?喳??嚗?*/
+        float b0 = 0.062f, bm = 0.72f, bt = 0.90f;
+        float w0 = 0.026f, wm = 0.020f, th = 0.008f;
+        float ox[4] = {-1.0f, 0.0f, 1.0f, 0.0f};
+        float oz[4] = { 0.0f, 1.0f, 0.0f,-1.0f};
+        Vec3 vb[4], vm[4], vt;
+        for (int i = 0; i < 4; ++i) {
+            vb[i] = xf_point(xf, hx + right_v.x * (ox[i] * w0), hy + axis.y * b0 + fwd_v.y * (oz[i] * th), hz + axis.z * b0 + fwd_v.z * (oz[i] * th));
+            vm[i] = xf_point(xf, hx + right_v.x * (ox[i] * wm), hy + axis.y * bm + fwd_v.y * (oz[i] * th * 0.7f), hz + axis.z * bm + fwd_v.z * (oz[i] * th * 0.7f));
+        }
+        vt = xf_point(xf, hx, hy + axis.y * bt, hz + axis.z * bt);
+        for (int i = 0; i < 4; ++i) {
+            int j = (i + 1) & 3;
+            Vec3 n = xf_normal(xf, (ox[i] + ox[j]) * 0.5f, fwd_v.y * (oz[i] + oz[j]), fwd_v.z * (oz[i] + oz[j]));
+            float ua = (i & 1) ? 0.54f : 0.98f;
+            float ub = (j & 1) ? 0.54f : 0.98f;
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, vb[i], n, ua, 0.86f, vb[j], n, ub, 0.86f, vm[j], n, ub, 0.95f, tr, tg, tb, alpha);
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, vb[i], n, ua, 0.86f, vm[j], n, ub, 0.95f, vm[i], n, ua, 0.95f, tr, tg, tb, alpha);
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, vm[i], n, ua, 0.95f, vm[j], n, ub, 0.95f, vt, n, 0.98f, 0.99f, tr, tg, tb, alpha);
+        }
+    } else {
+        /* 1. ??函??瑟?獢?(-0.82m .. +1.22m) ???蝯脩?蝝? */
+        for (int pass = 0; pass < 2; ++pass) {
+            float t0 = (pass == 0) ? -0.82f : 1.06f;
+            float t1 = (pass == 0) ?  1.22f : 1.22f;
+            float r0 = (pass == 0) ?  0.015f : 0.044f;
+            float r1 = (pass == 0) ?  0.016f : 0.018f;
+            float cr = (pass == 0) ? tr * 0.82f : tr * 1.15f;
+            float cg = (pass == 0) ? tg * 0.70f : tg * 0.25f;
+            float cb = (pass == 0) ? tb * 0.55f : tb * 0.25f;
+            float u0 = 0.55f, v0 = (pass == 0) ? 0.54f : 0.12f;
+            for (int i = 0; i < 6; ++i) {
+                float a0 = (COMBAT_TWO_PI * (float)i) / 6.0f;
+                float a1 = (COMBAT_TWO_PI * (float)(i + 1)) / 6.0f;
+                float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+                Vec3 p00 = xf_point(xf, hx + c0 * r0, hy + axis.y * t0 + fwd_v.y * s0 * r0, hz + axis.z * t0 + fwd_v.z * s0 * r0);
+                Vec3 p10 = xf_point(xf, hx + c1 * r0, hy + axis.y * t0 + fwd_v.y * s1 * r0, hz + axis.z * t0 + fwd_v.z * s1 * r0);
+                Vec3 p01 = xf_point(xf, hx + c0 * r1, hy + axis.y * t1 + fwd_v.y * s0 * r1, hz + axis.z * t1 + fwd_v.z * s1 * r1);
+                Vec3 p11 = xf_point(xf, hx + c1 * r1, hy + axis.y * t1 + fwd_v.y * s1 * r1, hz + axis.z * t1 + fwd_v.z * s1 * r1);
+                Vec3 n = xf_normal(xf, c0, fwd_v.y * s0, fwd_v.z * s0);
+                push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, p00, n, u0, v0, p10, n, u0 + 0.12f, v0, p11, n, u0 + 0.12f, v0 + 0.08f, cr, cg, cb, alpha);
+                push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, p00, n, u0, v0, p11, n, u0 + 0.12f, v0 + 0.08f, p01, n, u0, v0 + 0.08f, cr, cg, cb, alpha);
+            }
+        }
+
+        /* 2. ?唾?銵瑽賢??潭?撠?(+1.21m .. +1.60m) */
+        float b0 = 1.21f, bm = 1.36f, bt = 1.60f;
+        float w0 = 0.018f, wm = 0.032f, th = 0.011f;
+        float ox[4] = {-1.0f, 0.0f, 1.0f, 0.0f};
+        float oz[4] = { 0.0f, 1.0f, 0.0f,-1.0f};
+        Vec3 vb[4], vm[4], vt;
+        for (int i = 0; i < 4; ++i) {
+            vb[i] = xf_point(xf, hx + ox[i] * w0, hy + axis.y * b0 + fwd_v.y * oz[i] * th * 0.7f, hz + axis.z * b0 + fwd_v.z * oz[i] * th * 0.7f);
+            vm[i] = xf_point(xf, hx + ox[i] * wm, hy + axis.y * bm + fwd_v.y * oz[i] * th, hz + axis.z * bm + fwd_v.z * oz[i] * th);
+        }
+        vt = xf_point(xf, hx, hy + axis.y * bt, hz + axis.z * bt);
+        for (int i = 0; i < 4; ++i) {
+            int j = (i + 1) & 3;
+            Vec3 n = xf_normal(xf, (ox[i] + ox[j]) * 0.5f, fwd_v.y * (oz[i] + oz[j]), fwd_v.z * (oz[i] + oz[j]));
+            float ua = (i & 1) ? 0.54f : 0.98f;
+            float ub = (j & 1) ? 0.54f : 0.98f;
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, vb[i], n, ua, 0.86f, vb[j], n, ub, 0.86f, vm[j], n, ub, 0.94f, tr, tg, tb, alpha);
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, vb[i], n, ua, 0.86f, vm[j], n, ub, 0.94f, vm[i], n, ua, 0.94f, tr, tg, tb, alpha);
+            push_tex_tri(count, MAX_ENEMY_BATCH_VERTS, vm[i], n, ua, 0.94f, vm[j], n, ub, 0.94f, vt, n, 0.98f, 0.99f, tr, tg, tb, alpha);
+        }
+    }
 }
 
 static void push_vfx_tri(int *count, int max_verts,
@@ -1651,6 +2249,8 @@ static void push_vfx_tri(int *count, int max_verts,
 }
 
 static void render_batched_enemies_and_shadows(const GameState *state) {
+    ensure_soldier_atlas();
+
     int enemy_vert_count = 0;
     int shadow_vert_count = 0;
 
@@ -1664,57 +2264,165 @@ static void render_batched_enemies_and_shadows(const GameState *state) {
             alpha = clampf(e->state_timer / 1.4f, 0.0f, 1.0f);
         }
 
-        /* Subtle marching bob for alive soldiers */
-        float bob = (e->state == ENEMY_ALIVE) ? fabsf(sinf(aux->anim_phase)) * 0.09f : 0.0f;
+        EnemyXform xf = make_enemy_xform(e);
+        float phase = aux->anim_phase;
+        float bob = (e->state == ENEMY_ALIVE) ? fabsf(sinf(phase)) * 0.038f : 0.0f;
+        float stride = (e->state == ENEMY_ALIVE) ? sinf(phase) * 0.42f : 0.0f;
         float flash = clampf(aux->hit_flash / 0.22f, 0.0f, 1.0f);
+        bool is_swordsman = ((i & 1) == 1);
 
-        /* Armored torso (iron-bronze & crimson tunic) */
-        float tr = lerpf(0.42f, 1.0f, flash);
-        float tg = lerpf(0.14f, 0.85f, flash);
-        float tb = lerpf(0.12f, 0.45f, flash);
-        push_enemy_box(&enemy_vert_count, e,
-                       -0.28f, 0.62f + bob, -0.18f,
-                        0.28f, 1.42f + bob,  0.18f,
-                       tr, tg, tb, alpha);
+        /* ??????擃漁?腹嚗像??????(1,1,1) 隞亙??游??曄?摨?撖怠祕?釭鞎澆?蝝啁? */
+        float tr = lerpf(0.96f, 1.45f, flash);
+        float tg = lerpf(0.95f, 1.25f, flash);
+        float tb = lerpf(0.94f, 0.85f, flash);
 
-        /* Legs / dark iron greaves */
-        float lr = lerpf(0.20f, 0.95f, flash);
-        float lg = lerpf(0.19f, 0.78f, flash);
-        float lb = lerpf(0.22f, 0.40f, flash);
-        push_enemy_box(&enemy_vert_count, e,
-                       -0.22f, 0.00f, -0.14f,
-                        0.22f, 0.64f + bob, 0.14f,
-                       lr, lg, lb, alpha);
+        /* 1. ?祕 7.5 ?剛澈?????剝鈭?蝬脫嚗_uv ?湔????Tile (0,0) [0.01..0.49] ?改?蝺?撖怠祕?垣擃鳴?嚗?*/
+        const SolRing head_chain[9] = {
+            {0.0f, 1.39f + bob, -0.004f, 0.056f, 0.056f,  0.0f, 0.01f, 0.49f, 0.02f}, /* ?豢 */
+            {0.0f, 1.45f + bob, -0.002f, 0.049f, 0.051f,  0.0f, 0.01f, 0.49f, 0.10f}, /* ?訾葉 */
+            {0.0f, 1.49f + bob,  0.008f, 0.060f, 0.074f, -0.3f, 0.01f, 0.49f, 0.15f}, /* 銝毀銝? */
+            {0.0f, 1.54f + bob,  0.010f, 0.072f, 0.089f, -1.1f, 0.01f, 0.49f, 0.24f}, /* ?游???3D 曌餅? */
+            {0.0f, 1.59f + bob,  0.006f, 0.075f, 0.092f, -0.6f, 0.01f, 0.49f, 0.30f}, /* ???撘?*/
+            {0.0f, 1.63f + bob,  0.002f, 0.076f, 0.092f,  0.0f, 0.01f, 0.49f, 0.37f}, /* 憿?蝝??寥? */
+            {0.0f, 1.67f + bob, -0.004f, 0.066f, 0.080f,  0.0f, 0.01f, 0.49f, 0.43f}, /* 憓券?憿梢?擃?*/
+            {0.0f, 1.70f + bob, -0.008f, 0.032f, 0.036f,  0.0f, 0.01f, 0.49f, 0.46f}, /* 蝺??垣擃桅姣 */
+            {0.0f, 1.74f + bob, -0.010f, 0.022f, 0.024f,  0.0f, 0.01f, 0.49f, 0.49f}  /* 撠???*/
+        };
+        push_welded_chain(&enemy_vert_count, &xf, head_chain, 9, 10, true, tr, tg, tb, alpha);
 
-        /* Helmet (burnished steel with bronze trim) */
-        float hr = lerpf(0.32f, 1.0f, flash);
-        float hg = lerpf(0.30f, 0.90f, flash);
-        float hb = lerpf(0.28f, 0.55f, flash);
-        push_enemy_box(&enemy_vert_count, e,
-                       -0.20f, 1.44f + bob, -0.20f,
-                        0.20f, 1.80f + bob,  0.20f,
-                       hr, hg, hb, alpha);
+        /* 2. ???函?鞎澆?????鈭粹?頠撟對??踹?頝刻票??憛?UV 銝脰嚗? */
+        /* 2a. 蝐喟蝎獄撣銵????(Tile 0,1 銝? v:0.52..0.73) */
+        const SolRing skirt_chain[2] = {
+            {0.0f, 0.73f + bob, 0.0f, 0.188f, 0.132f, 0.0f, 0.02f, 0.48f, 0.53f},
+            {0.0f, 0.89f + bob, 0.0f, 0.156f, 0.112f, 0.0f, 0.02f, 0.48f, 0.72f}
+        };
+        push_welded_chain(&enemy_vert_count, &xf, skirt_chain, 2, 10, true, tr, tg, tb, alpha);
 
-        /* Spear shaft + bronze tip (only 6 tris = 18 verts using a slim box for batching) */
-        if (enemy_vert_count + 24 <= MAX_ENEMY_BATCH_VERTS) {
-            Vec3 s0 = transform_enemy_point(e, 0.34f, 0.45f + bob, -0.45f);
-            Vec3 s1 = transform_enemy_point(e, 0.40f, 0.45f + bob, -0.45f);
-            Vec3 s2 = transform_enemy_point(e, 0.40f, 1.65f + bob,  1.25f);
-            Vec3 s3 = transform_enemy_point(e, 0.34f, 1.65f + bob,  1.25f);
-            Vec3 sn = transform_enemy_normal(e, 0.0f, 1.0f, 0.0f);
-            push_lit_tri(&enemy_vert_count, MAX_ENEMY_BATCH_VERTS, s0, s1, s2, sn, 0.52f, 0.36f, 0.22f, alpha);
-            push_lit_tri(&enemy_vert_count, MAX_ENEMY_BATCH_VERTS, s0, s2, s3, sn, 0.52f, 0.36f, 0.22f, alpha);
+        /* 2b. 暺??嗉撖祈撣?(Tile 1,1 銝剜挾 v:0.68..0.82) */
+        const SolRing belt_chain[2] = {
+            {0.0f, 0.88f + bob, 0.000f, 0.158f, 0.114f, 0.0f, 0.52f, 0.98f, 0.68f},
+            {0.0f, 0.97f + bob, 0.002f, 0.153f, 0.110f, 0.2f, 0.52f, 0.98f, 0.82f}
+        };
+        push_welded_chain(&enemy_vert_count, &xf, belt_chain, 2, 10, true, tr, tg, tb, alpha);
 
-            Vec3 t0 = transform_enemy_point(e, 0.32f, 1.62f + bob, 1.22f);
-            Vec3 t1 = transform_enemy_point(e, 0.42f, 1.62f + bob, 1.22f);
-            Vec3 t2 = transform_enemy_point(e, 0.37f, 1.88f + bob, 1.68f);
-            push_lit_tri(&enemy_vert_count, MAX_ENEMY_BATCH_VERTS, t0, t1, t2, sn, 0.85f, 0.85f, 0.90f, alpha);
+        /* 2c. 撖怠祕蝝??????拍 (Tile 1,0 v:0.02..0.48) */
+        const SolRing cuirass_chain[4] = {
+            {0.0f, 0.96f + bob, 0.002f, 0.151f, 0.109f, 0.2f, 0.52f, 0.98f, 0.03f},
+            {0.0f, 1.10f + bob, 0.004f, 0.166f, 0.118f, 0.5f, 0.52f, 0.98f, 0.18f},
+            {0.0f, 1.26f + bob, 0.008f, 0.188f, 0.130f, 1.0f, 0.52f, 0.98f, 0.36f},
+            {0.0f, 1.37f + bob, 0.002f, 0.192f, 0.122f, 0.5f, 0.52f, 0.98f, 0.48f}
+        };
+        push_welded_chain(&enemy_vert_count, &xf, cuirass_chain, 4, 10, true, tr, tg, tb, alpha);
+
+        /* 2d. ???嗆??抵?蝐喟鈭日??扯﹝? (Tile 0,1 v:0.54..0.72) */
+        const SolRing collar_chain[2] = {
+            {0.0f, 1.36f + bob,  0.002f, 0.188f, 0.120f, 0.3f, 0.02f, 0.48f, 0.55f},
+            {0.0f, 1.42f + bob, -0.002f, 0.068f, 0.066f, 0.0f, 0.02f, 0.48f, 0.72f}
+        };
+        push_welded_chain(&enemy_vert_count, &xf, collar_chain, 2, 10, true, tr, tg, tb, alpha);
+
+        /* ??膜暻餃??拚??璉?怨撣塚??芰??銝???蝡荔?敺孵?瘨?抵??亦葦嚗? */
+        for (int s = -1; s <= 1; s += 2) {
+            const SolRing sh_dome[3] = {
+                {(float)s * 0.176f, 1.29f + bob, 0.0f, 0.068f, 0.072f, 0.0f, 0.02f, 0.48f, 0.65f},
+                {(float)s * 0.172f, 1.35f + bob, 0.0f, 0.058f, 0.062f, 0.0f, 0.02f, 0.48f, 0.70f},
+                {(float)s * 0.155f, 1.38f + bob, 0.0f, 0.025f, 0.028f, 0.0f, 0.02f, 0.48f, 0.73f}
+            };
+            push_welded_chain(&enemy_vert_count, &xf, sh_dome, 3, 8, false, tr, tg, tb, alpha);
+
+            float sa_ang = (s > 0) ? (0.5f * COMBAT_PI) : (-0.5f * COMBAT_PI);
+            push_textured_apron(&enemy_vert_count, &xf, 1.31f + bob, 1.40f + bob,
+                                0.215f, 0.128f, 0.135f, 0.092f, sa_ang, 0.75f,
+                                0.56f, 0.94f, 0.04f, 0.22f, tr, tg, tb, alpha);
+        }
+
+        /* 鞎澆?????Ｙ?璉???脰?敺??拍 */
+        push_textured_apron(&enemy_vert_count, &xf, 0.52f + bob, 0.89f + bob,
+                            0.126f, 0.148f, 0.114f, 0.116f, 0.0f, 0.62f,
+                            0.60f, 0.90f, 0.04f, 0.36f, tr, tg, tb, alpha);
+        push_textured_apron(&enemy_vert_count, &xf, 0.58f + bob, 0.89f + bob,
+                            0.140f, 0.142f, 0.122f, 0.116f, COMBAT_PI, 0.68f,
+                            0.60f, 0.90f, 0.04f, 0.36f, tr * 0.9f, tg * 0.9f, tb * 0.9f, alpha);
+
+        /* 3. ?祕??敶??嚗?畾菜楛?啁?蝐仆 Tile(0,1) v:0.76..0.98嚗?畾萇?璉漱????Tile(1,1) v:0.51..0.66嚗銝脰嚗? */
+        static const float leg_r[5] = {0.088f, 0.098f, 0.060f, 0.056f, 0.042f};
+        for (int s = -1; s <= 1; s += 2) {
+            float hip_x = (float)s * 0.096f;
+            float hip_y = 0.86f + bob;
+            float hip_pitch = (float)s * stride;
+            float knee_flex = (e->state == ENEMY_ALIVE)
+                ? (0.14f + 0.42f * fmaxf(0.0f, -(float)s * sinf(phase + 0.5f)))
+                : 0.10f;
+            float shin_pitch = hip_pitch - knee_flex;
+            float ax, ay, az;
+
+            push_articulated_limb(&enemy_vert_count, &xf,
+                                  hip_x, hip_y, 0.0f, (float)s * 0.035f,
+                                  0.40f, hip_pitch, 0.37f, shin_pitch,
+                                  leg_r,
+                                  0.02f, 0.48f, 0.98f, 0.77f, /* 憭扯瘛梁撖祈仆 */
+                                  0.52f, 0.98f, 0.66f, 0.52f, /* 撠蝝?鈭文?蝬 */
+                                  tr, tg, tb, alpha, &ax, &ay, &az);
+
+            const SolRing boot_chain[3] = {
+                {ax, ay + 0.02f, az - 0.005f, 0.043f, 0.048f, 0.0f, 0.02f, 0.48f, 0.96f},
+                {ax, fmaxf(0.03f, ay - 0.05f), az + 0.032f, 0.048f, 0.088f, 0.0f, 0.02f, 0.48f, 0.88f},
+                {ax, fmaxf(0.00f, ay - 0.09f), az + 0.038f, 0.046f, 0.092f, 0.0f, 0.02f, 0.48f, 0.78f}
+            };
+            push_welded_chain(&enemy_vert_count, &xf, boot_chain, 3, 8, false, tr * 0.72f, tg * 0.72f, tb * 0.75f, alpha);
+        }
+
+        /* 4. ?祕??敶???嚗?畾萇掖?圈獄撣祝鋡?Tile(0,1) v:0.52..0.73嚗?畾萇?璉霅瑁? Tile(1,1) v:0.51..0.66嚗銝脰嚗? */
+        static const float arm_r[5] = {0.064f, 0.072f, 0.054f, 0.046f, 0.033f};
+        float sh_y = 1.33f + bob;
+        {
+            float l_up = -stride * 0.45f + 0.05f;
+            float l_lo = l_up + 0.52f;
+            float lx, ly, lz;
+            push_articulated_limb(&enemy_vert_count, &xf,
+                                  -0.178f, sh_y, 0.0f, -0.14f,
+                                  0.26f, l_up, 0.24f, l_lo,
+                                  arm_r,
+                                  0.02f, 0.48f, 0.73f, 0.53f,
+                                  0.52f, 0.98f, 0.66f, 0.52f,
+                                  tr, tg, tb, alpha, &lx, &ly, &lz);
+            const SolRing l_hand[3] = {
+                {lx, ly + 0.01f, lz, 0.032f, 0.034f, 0.0f, 0.15f, 0.35f, 0.08f},
+                {lx, ly - 0.03f, lz + 0.015f, 0.036f, 0.042f, 0.0f, 0.15f, 0.35f, 0.12f},
+                {lx, ly - 0.06f, lz + 0.022f, 0.022f, 0.026f, 0.0f, 0.15f, 0.35f, 0.16f}
+            };
+            push_welded_chain(&enemy_vert_count, &xf, l_hand, 3, 8, false, tr, tg, tb, alpha);
+        }
+
+        {
+            float r_up = is_swordsman ? (0.18f + stride * 0.25f) : (0.10f + stride * 0.15f);
+            float r_lo = is_swordsman ? (0.82f + stride * 0.28f) : (0.72f + stride * 0.16f);
+            float rx_h, ry_h, rz_h;
+            push_articulated_limb(&enemy_vert_count, &xf,
+                                  0.178f, sh_y, 0.0f, 0.14f,
+                                  0.26f, r_up, 0.24f, r_lo,
+                                  arm_r,
+                                  0.02f, 0.48f, 0.73f, 0.53f,
+                                  0.52f, 0.98f, 0.66f, 0.52f,
+                                  tr, tg, tb, alpha, &rx_h, &ry_h, &rz_h);
+
+            const SolRing r_hand[3] = {
+                {rx_h, ry_h + 0.01f, rz_h, 0.032f, 0.034f, 0.0f, 0.15f, 0.35f, 0.08f},
+                {rx_h, ry_h - 0.025f, rz_h + 0.02f, 0.038f, 0.044f, 0.0f, 0.15f, 0.35f, 0.12f},
+                {rx_h, ry_h - 0.055f, rz_h + 0.03f, 0.024f, 0.028f, 0.0f, 0.15f, 0.35f, 0.16f}
+            };
+            push_welded_chain(&enemy_vert_count, &xf, r_hand, 3, 8, false, tr, tg, tb, alpha);
+
+            float wp_pitch = is_swordsman ? (0.64f - stride * 0.20f) : (1.05f - stride * 0.12f);
+            push_realistic_weapon(&enemy_vert_count, &xf,
+                                  rx_h, ry_h - 0.02f, rz_h + 0.02f,
+                                  wp_pitch, is_swordsman, tr, tg, tb, alpha);
         }
 
         /* Ground contact shadow disc */
         if (shadow_vert_count + SHADOW_SEGMENTS * 3 <= MAX_SHADOW_BATCH_VERTS) {
             float shadow_scale = clampf(1.0f - e->position.y * 0.07f, 0.35f, 1.0f);
-            float rad = 0.52f * shadow_scale;
+            float rad = 0.48f * shadow_scale;
             float sa = 0.38f * shadow_scale * alpha;
             Vec3 c = {e->position.x, 0.03f, e->position.z};
             for (int seg = 0; seg < SHADOW_SEGMENTS; ++seg) {
@@ -1731,6 +2439,7 @@ static void render_batched_enemies_and_shadows(const GameState *state) {
 
     /* Draw ground shadows in 1 batched call */
     if (shadow_vert_count > 0) {
+        glDisable(GL_TEXTURE_2D);
         glDisable(GL_LIGHTING);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -1746,23 +2455,36 @@ static void render_batched_enemies_and_shadows(const GameState *state) {
         glDepthMask(GL_TRUE);
     }
 
-    /* Draw all 100-200 enemy soldiers in 1 batched call */
+    /* Draw all 100-200 realistic textured enemy soldiers in 1 batched call */
     if (enemy_vert_count > 0) {
         glEnable(GL_LIGHTING);
+        glShadeModel(GL_SMOOTH);
         glEnable(GL_COLOR_MATERIAL);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
+        if (s_soldier_tex_ready && s_soldier_tex != 0) {
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, s_soldier_tex);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        }
+
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_NORMAL_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
         glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(LitBatchVertex), &g_ctx.enemy_verts[0].x);
         glNormalPointer(GL_FLOAT, (GLsizei)sizeof(LitBatchVertex), &g_ctx.enemy_verts[0].nx);
+        glTexCoordPointer(2, GL_FLOAT, (GLsizei)sizeof(LitBatchVertex), &g_ctx.enemy_verts[0].u);
         glColorPointer(4, GL_FLOAT, (GLsizei)sizeof(LitBatchVertex), &g_ctx.enemy_verts[0].r);
         glDrawArrays(GL_TRIANGLES, 0, enemy_vert_count);
         glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisableClientState(GL_NORMAL_ARRAY);
         glDisableClientState(GL_VERTEX_ARRAY);
+
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDisable(GL_TEXTURE_2D);
     }
 }
 
@@ -2174,6 +2896,7 @@ void combat_init(GameState *state) {
     }
     state->active_enemy_count = TARGET_ENEMY_COUNT;
     rebuild_spatial_grid(state);
+    ensure_soldier_atlas();
     ui_audio_play_sfx(SFX_WAR_DRUM);
 }
 
@@ -2255,7 +2978,7 @@ void combat_render_enemies_and_vfx(const GameState *state) {
     if (wglGetCurrentContext() == NULL) return;
 
     glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
-                 GL_CURRENT_BIT | GL_POLYGON_BIT);
+                 GL_CURRENT_BIT | GL_POLYGON_BIT | GL_TEXTURE_BIT);
 
     render_batched_enemies_and_shadows(state);
     render_batched_vfx(state);
