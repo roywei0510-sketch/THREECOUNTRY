@@ -958,6 +958,211 @@ static void detonate_inferno_ultimate(GameState *state) {
     }
 }
 
+static void get_camera_basis_xz(const GameState *state, float *fwd_x, float *fwd_z,
+                                float *right_x, float *right_z) {
+    float fx = state->camera.target.x - state->camera.position.x;
+    float fz = state->camera.target.z - state->camera.position.z;
+    float len = vec3_len_xz(fx, fz);
+    if (len < 1e-3f) {
+        fx = 0.0f;
+        fz = -1.0f;
+    } else {
+        fx /= len;
+        fz /= len;
+    }
+    *fwd_x = fx;
+    *fwd_z = fz;
+    /* Right-hand cross (forward x up(0,1,0)) = (-fz, fx) */
+    *right_x = -fz;
+    *right_z = fx;
+}
+
+static void find_densest_enemy_cluster(const GameState *state, Vec3 *out_center, int *out_nearby_count) {
+    const float px = state->player.position.x;
+    const float pz = state->player.position.z;
+
+    float best_score = -1.0f;
+    Vec3 best_pos = {px, 0.0f, pz};
+    int nearby_total = 0;
+
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        if (state->enemies[i].state != ENEMY_ALIVE) continue;
+        float dxp = state->enemies[i].position.x - px;
+        float dzp = state->enemies[i].position.z - pz;
+        float dp = vec3_len_xz(dxp, dzp);
+        if (dp <= 12.0f) {
+            nearby_total++;
+        }
+
+        /* Sample every 3rd enemy as candidate cluster anchor for O(N) performance */
+        if ((i % 3) != 0) continue;
+
+        int cx = (int)floorf((state->enemies[i].position.x - GRID_WORLD_MIN) / GRID_CELL_SIZE);
+        int cz = (int)floorf((state->enemies[i].position.z - GRID_WORLD_MIN) / GRID_CELL_SIZE);
+        int density = 0;
+        for (int dz = -1; dz <= 1; ++dz) {
+            int nz = cz + dz;
+            if (nz < 0 || nz >= GRID_DIM) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
+                int nx = cx + dx;
+                if (nx < 0 || nx >= GRID_DIM) continue;
+                int other = g_ctx.grid_head[nz * GRID_DIM + nx];
+                while (other != -1) {
+                    density++;
+                    other = g_ctx.grid_next[other];
+                }
+            }
+        }
+
+        float score = (float)density - dp * 0.18f;
+        if (score > best_score) {
+            best_score = score;
+            best_pos = state->enemies[i].position;
+        }
+    }
+
+    *out_center = best_pos;
+    *out_nearby_count = nearby_total;
+}
+
+static void update_player_and_controls(GameState *state, float sim_dt, float raw_dt) {
+    PlayerState *p = &state->player;
+
+    float move_x = 0.0f;
+    float move_z = 0.0f;
+    bool want_attack = false;
+    bool want_ult = false;
+
+    if (state->mode == GAME_MODE_MANUAL) {
+        float fx, fz, rx, rz;
+        get_camera_basis_xz(state, &fx, &fz, &rx, &rz);
+
+        if ((GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState(VK_UP) & 0x8000)) {
+            move_x += fx;
+            move_z += fz;
+        }
+        if ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000)) {
+            move_x -= fx;
+            move_z -= fz;
+        }
+        if ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000)) {
+            move_x += rx;
+            move_z += rz;
+        }
+        if ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000)) {
+            move_x -= rx;
+            move_z -= rz;
+        }
+
+        bool lmb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        bool rmb = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        if (lmb && !g_ctx.prev_lmb) {
+            want_attack = true;
+        }
+        if (rmb && !g_ctx.prev_rmb) {
+            want_ult = true;
+        }
+        g_ctx.prev_lmb = lmb;
+        g_ctx.prev_rmb = rmb;
+    } else {
+        /* GAME_MODE_AUTO_DEMO: autonomous Musou combat showcase AI */
+        g_ctx.auto_retarget_timer -= raw_dt;
+        int nearby_enemies = 0;
+        if (g_ctx.auto_retarget_timer <= 0.0f) {
+            find_densest_enemy_cluster(state, &g_ctx.auto_target_pos, &nearby_enemies);
+            g_ctx.auto_retarget_timer = 0.20f;
+        } else {
+            for (int i = 0; i < MAX_ENEMIES; ++i) {
+                if (state->enemies[i].state == ENEMY_ALIVE) {
+                    float d = vec3_len_xz(state->enemies[i].position.x - p->position.x,
+                                          state->enemies[i].position.z - p->position.z);
+                    if (d <= 12.0f) nearby_enemies++;
+                }
+            }
+        }
+
+        float dx = g_ctx.auto_target_pos.x - p->position.x;
+        float dz = g_ctx.auto_target_pos.z - p->position.z;
+        float dist = vec3_len_xz(dx, dz);
+
+        if (dist > 1.2f) {
+            move_x = dx / dist;
+            move_z = dz / dist;
+        }
+
+        if (g_ctx.auto_ult_cooldown > 0.0f) {
+            g_ctx.auto_ult_cooldown -= raw_dt;
+        }
+
+        if (p->ult_charge >= 100.0f && nearby_enemies >= 8 && g_ctx.auto_ult_cooldown <= 0.0f) {
+            want_ult = true;
+        } else if (dist < 5.6f || nearby_enemies >= 3) {
+            want_attack = true;
+        }
+    }
+
+    float move_len = vec3_len_xz(move_x, move_z);
+    if (move_len > 1e-4f) {
+        move_x /= move_len;
+        move_z /= move_len;
+    }
+
+    /* Update combo continuation window */
+    if (g_ctx.combo_window_timer > 0.0f) {
+        g_ctx.combo_window_timer -= sim_dt;
+        if (g_ctx.combo_window_timer <= 0.0f) {
+            g_ctx.combo_window_timer = 0.0f;
+            if (p->action == PLAYER_IDLE || p->action == PLAYER_RUN) {
+                p->combo_step = 0;
+            }
+        }
+    }
+
+    /* Handle Inferno Ultimate trigger (can cancel normal attacks/movement) */
+    if (want_ult && p->ult_charge >= 100.0f && p->action != PLAYER_ULTIMATE_INFERNO) {
+        start_inferno_ultimate(state);
+    }
+
+    /* Active PlayerAction state machine */
+    if (p->action == PLAYER_ULTIMATE_INFERNO) {
+        /* Use raw_dt for cinematic timeline so slow-motion duration stays crisp */
+        p->action_timer -= raw_dt;
+        float elapsed = 1.35f - p->action_timer;
+
+        if (elapsed < 0.45f) {
+            /* Phase 1: dramatic zoom-in & slow-motion buildup */
+            float t = clampf(elapsed / 0.45f, 0.0f, 1.0f);
+            state->camera.zoom_offset = lerpf(state->camera.zoom_offset, -3.8f, clampf(raw_dt * 10.0f, 0.0f, 1.0f));
+            state->combat.time_scale = lerpf(state->combat.time_scale, 0.20f, clampf(raw_dt * 12.0f, 0.0f, 1.0f));
+            state->camera.shake_intensity = clampf(state->camera.shake_intensity + raw_dt * 0.4f * t, 0.0f, 0.35f);
+
+            /* Swirling flame vortex particles gathering around Lu Bu */
+            for (int k = 0; k < 3; ++k) {
+                float a = rng_range(0.0f, COMBAT_TWO_PI);
+                float r = rng_range(2.2f, 5.5f) * (1.0f - 0.55f * t);
+                Vec3 pos = {p->position.x + cosf(a) * r, rng_range(0.2f, 2.0f), p->position.z + sinf(a) * r};
+                Vec3 vel = {-cosf(a) * 5.0f - sinf(a) * 4.0f, rng_range(1.5f, 4.5f), -sinf(a) * 5.0f + cosf(a) * 4.0f};
+                spawn_particle(PARTICLE_EMBER, pos, vel, 0.36f, 0.20f, 0.05f, 1.0f, 0.50f, 0.08f, 1.0f);
+            }
+        } else {
+            /* Phase 2: detonation! */
+            if (!g_ctx.ult_detonated) {
+                g_ctx.ult_detonated = true;
+                detonate_inferno_ultimate(state);
+            }
+            /* Phase 3: smooth recovery of zoom and time_scale */
+            state->camera.zoom_offset = lerpf(state->camera.zoom_offset, 0.0f, clampf(raw_dt * 4.5f, 0.0f, 1.0f));
+            state->combat.time_scale = lerpf(state->combat.time_scale, 1.0f, clampf(raw_dt * 5.0f, 0.0f, 1.0f));
+        }
+
+        if (p->action_timer <= 0.0f) {
+            p->action = PLAYER_IDLE;
+            p->action_timer = 0.0f;
+            state->camera.zoom_offset = 0.0f;
+            state->combat.time_scale = 1.0f;
+        }
+    }
+}
 
 void combat_init(GameState *state) { (void)state; }
 void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
