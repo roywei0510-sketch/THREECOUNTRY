@@ -661,7 +661,7 @@ static void draw_realistic_halberd(void) {
  * 寫實織物垂墜深紅暗紋大披風（自然肩摺＋物理風浪）
  * ========================================================================= */
 
-static void draw_realistic_cape(float flare) {
+static void draw_realistic_cape(float flare, float prone, float kneel) {
     const int rows = 18;
     const int half_cols = 10;
     tint3f(0.95f, 0.92f, 0.92f);
@@ -674,7 +674,7 @@ static void draw_realistic_cape(float flare) {
             for (int k = 0; k < 2; ++k) {
                 float v = (float)(j + k) / (float)rows;
                 float tv = 0.51f + 0.23f * v;
-                float wave = sinf(4.6f * wind_time - 6.5f * v + 1.2f * u);
+                float wave = sinf(4.6f * wind_time - 6.5f * v + 1.2f * u) * (1.0f - 0.88f * prone);
                 float fold = cosf(10.0f * u + 0.7f * wave);
 
                 glNormal3f(0.42f * sinf(10.0f * u + wave), 0.16f + flare * 0.35f, 1.0f);
@@ -682,6 +682,9 @@ static void draw_realistic_cape(float flare) {
                 float x = u * (0.23f + 0.34f * v) + 0.12f * v * wave;
                 float y = 0.53f - v * (1.38f - 0.36f * flare) + v * v * (0.07f * wave + 0.05f * u * u);
                 float z = 0.165f + v * (0.32f + 0.68f * flare + 0.08f * wave) + 0.032f * fold * v;
+                /* 跪下時披風下襬堆在地面，前撲後沿背甲及腿部垂下。 */
+                y += 0.29f * v * v * kneel * (1.0f - prone);
+                z -= 0.438f * v * v * prone;
                 glVertex3f(x, y, z);
             }
         }
@@ -753,7 +756,45 @@ static void draw_realistic_head(float flare) {
  * 寫實八頭身軀幹、雙節手臂與修長雙腿（連續焊接曲面＋魚鱗／玄鐵貼圖）
  * ========================================================================= */
 
-static void rig(Pose p, float left_knee) {
+/* 結局使用獨立的實秒時間軸，沿用原本的受創、跪地、前撲與回彈節奏。 */
+static Pose fall_pose(float t) {
+    static const struct { float time; Pose pose; } keys[] = {
+        {0,     {0,2,-8,12,28,-14,-25,6,10,0}},
+        {0.28f, {-.03f,-14,9,-15,36,-14,-25,9,24,.22f}},
+        {0.91f, {-.424f,23,6,23,31,-14,-25,4,93,.12f}},
+        {1.25f, {-.444f,35,2,40,21,-14,-25,3,102,.05f}},
+        {1.64f, {-.54f,61,0,106,42,-14,-25,2,87,0}},
+        {1.99f, {-.771f,89,0,166,12,-14,-25,0,11,0}},
+        {2.11f, {-.733f,85,0,157,18,-14,-25,0,16,0}},
+        {2.38f, {-.77f,90,0,169,9,-14,-25,0,9,0}}
+    };
+    const size_t count = sizeof(keys) / sizeof(keys[0]);
+    for (size_t i = 1; i < count; ++i) {
+        if (t < keys[i].time) {
+            float span = keys[i].time - keys[i-1].time;
+            return tween(keys[i-1].pose, keys[i].pose, (t - keys[i-1].time) / span);
+        }
+    }
+    return keys[count-1].pose;
+}
+
+static void rig(Pose p, float left_knee, float fall_time) {
+    bool falling = fall_time >= 0.0f;
+    float kneel = smooth01((fall_time - 0.27f) / 0.64f);
+    float prone = smooth01((fall_time - 1.25f) / 0.74f);
+    if (falling) {
+        /* 從新版右手握點脫離，長桿末端接地後以接觸點為支撐落平。 */
+        float drop = smooth01((fall_time - 0.04f) / 0.89f);
+        float bounce = 0.087f * sinf(LUBU_PI * smooth01((fall_time - 0.93f) / 0.28f));
+        float tilt = -25.0f - 65.0f * drop;
+        float height = fmaxf(0.932f - 0.864f * drop, 1.12f * cosf(tilt * LUBU_PI / 180.0f));
+        glPushMatrix();
+        glTranslatef(0.364f + 0.40f * drop, height + bounce, -0.22f - 0.20f * drop);
+        glRotatef(-22.0f + 14.0f * drop, 0, 1, 0);
+        glRotatef(tilt, 1, 0, 0);
+        draw_realistic_halberd();
+        glPopMatrix();
+    }
     /* 骨盆中心位於真實人體高度 0.95m（腿長佔全身一半以上，徹底擺脫五短積木比例） */
     glTranslatef(0.0f, 0.95f + p.height, 0.0f);
 
@@ -763,7 +804,10 @@ static void rig(Pose p, float left_knee) {
         glTranslatef(0.108f * (float)s, 0.0f, 0.0f);
         glRotatef((float)s * 3.5f, 0.0f, 0.0f, 1.0f);
         float knee = (s < 0) ? left_knee : p.knee;
-        glRotatef((float)s * p.stride + knee * 0.45f, 1.0f, 0.0f, 0.0f);
+        float thigh = (float)s * p.stride + knee * 0.45f;
+        thigh += (6.0f - thigh) * kneel;
+        thigh += (-84.0f - thigh) * prone;
+        glRotatef(thigh, 1.0f, 0.0f, 0.0f);
 
         /* 大腿連續焊接網格（髖根 -> 股四頭肌中段 -> 膝上收束） */
         static const LoftRing thigh_rings[] = {
@@ -860,12 +904,12 @@ static void rig(Pose p, float left_knee) {
                               0.02f, 0.48f, 0.52f, 0.98f, 0.90f, 0.90f, 0.95f);
 
     /* 深紅暗紋大披風 */
-    draw_realistic_cape(p.flare);
+    draw_realistic_cape(p.flare, prone, kneel);
 
     /* 3. 寫實武將頭顱與紫金冠雙翎（降低頸根至 0.58m，呈現精悍粗壯武將頸部比例） */
     glPushMatrix();
     glTranslatef(0.0f, 0.580f, 0.0f);
-    glRotatef(p.lean * 0.50f, 1.0f, 0.0f, 0.0f);
+    glRotatef(p.lean * 0.50f * (1.0f - prone), 1.0f, 0.0f, 0.0f);
     glRotatef(-25.0f * sinf(p.twist * 0.0174533f), 0.0f, 1.0f, 0.0f);
     draw_realistic_head(p.flare);
     glPopMatrix();
@@ -874,9 +918,9 @@ static void rig(Pose p, float left_knee) {
     for (int s = -1; s <= 1; s += 2) {
         glPushMatrix();
         glTranslatef(0.255f * (float)s, 0.485f, 0.0f);
-        float arm = (s > 0) ? p.arm : (22.0f - p.arm * 0.55f);
-        float elbow = (s > 0) ? p.elbow : 40.0f;
-        glRotatef((float)s * 9.0f, 0.0f, 0.0f, 1.0f);
+        float arm = (s > 0 || falling) ? p.arm : (22.0f - p.arm * 0.55f);
+        float elbow = (s > 0 || falling) ? p.elbow : 40.0f;
+        glRotatef((float)s * (9.0f - 27.0f * prone), 0.0f, 0.0f, 1.0f);
         glRotatef(arm, 1.0f, 0.0f, 0.0f);
 
         /* 貼合三角肌曲線的雙層威武魚鱗吞肩甲 */
@@ -919,7 +963,7 @@ static void rig(Pose p, float left_knee) {
         };
         draw_welded_loft(hand_rings, 3, 0.02f, 0.48f, 0.52f, 0.98f, false, 0.62f, 0.54f, 0.50f);
 
-        if (s > 0) {
+        if (s > 0 && !falling) {
             glRotatef(-(float)s * 8.5f, 0.0f, 0.0f, 1.0f);
             glRotatef(-arm - elbow + p.lean, 1.0f, 0.0f, 0.0f);
             glRotatef(p.swing, 0.0f, 1.0f, 0.0f);
@@ -955,13 +999,13 @@ void character_lubu_update(PlayerState *player, float dt) {
     player->action_timer += dt;
 }
 
-void character_lubu_render(const PlayerState *player) {
+static void render_pose(const PlayerState *player, float fall_time) {
     if (!wglGetCurrentContext()) return;
     ensure_trig_and_atlas();
 
-    Pose pose = sample_pose(player);
+    Pose pose = fall_time >= 0.0f ? fall_pose(fall_time) : sample_pose(player);
     float left_knee = pose.knee;
-    if (player->action == PLAYER_RUN) {
+    if (fall_time < 0.0f && player->action == PLAYER_RUN) {
         PlayerState opposite = *player;
         opposite.action_timer += 2.0f / 7.5f;
         left_knee = sample_pose(&opposite).knee;
@@ -996,7 +1040,7 @@ void character_lubu_render(const PlayerState *player) {
     glDisable(GL_LIGHTING);
     glColor3ub(44, 34, 42);
     shadow_pass = true;
-    rig(pose, left_knee);
+    rig(pose, left_knee, fall_time);
     shadow_pass = false;
     glPopMatrix();
     glPopMatrix();
@@ -1026,9 +1070,17 @@ void character_lubu_render(const PlayerState *player) {
     glPushMatrix();
     glTranslatef(player->position.x, player->position.y, player->position.z);
     glRotatef(player->yaw * 57.29578f, 0.0f, 1.0f, 0.0f);
-    rig(pose, left_knee);
+    rig(pose, left_knee, fall_time);
     glPopMatrix();
 
     glBindTexture(GL_TEXTURE_2D, 0);
     glPopAttrib();
+}
+
+void character_lubu_render(const PlayerState *player) {
+    render_pose(player, -1.0f);
+}
+
+void character_lubu_render_fall(const PlayerState *player, float seconds) {
+    render_pose(player, fmaxf(0.0f, seconds));
 }

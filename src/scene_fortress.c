@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "engine_math.h"
 #include <math.h>
 #include <stdlib.h>
 #define WIN32_LEAN_AND_MEAN
@@ -130,30 +131,59 @@ static void tower(float x,float base,float radius) {
     glPopMatrix();
 }
 
+/* 門扇、門釘及門環以門柱為軸一起向城內旋轉。 */
+static void gate_leaf(int s) {
+    box(s*2.45f,3.9f,-24.32f,4.9f,7.8f,.36f,red);
+    for (int i=0;i<8;i++) {
+        float x=s*(.32f+.6f*i);
+        box(x,3.9f,-24.1f,.553f,7.76f,.12f,i%2?0xbf3223:0xac291e);
+        for (int j=0;j<8;j++) box(x,.59f+.93f*j,-23.98f,.145f,.145f,.14f,brass);
+    }
+    for (int j=0;j<3;j++) box(s*2.46f,.25f+3.6f*j,-24,4.88f,.21f,.15f,tile);
+    box(.68f*s,3.76f,-23.84f,.6f,.67f,.19f,brass);
+}
+
+static void gates(float open) {
+    for (int s=-1;s<=1;s+=2) {
+        glPushMatrix();
+        glTranslatef(4.9f*s,0,-24.32f);
+        glRotatef(-s*86.f*open,0,1,0);
+        glTranslatef(-4.9f*s,0,24.32f);
+        if (scenery) glCallList(scenery+(s<0?2:3));
+        else gate_leaf(s);
+        glPopMatrix();
+    }
+}
+
 static void fortress(void) {
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D,stone);
     box(0,-.25f,0,112,.5f,112,0xbea9a0);
-    box(0,4,-29,110,8,5,0x928b8a);
-    box(0,5,-28,14,10,7,0xaba3a0);
+    /* 將原本實心的牆體切成兩側門墩和上方過梁。 */
+    box(0,8.9f,-28,14,2.2f,7,0xaba3a0);
     for (int i=-27;i<=27;i++) box(2*i,8.48f,-27,1.17f,1.12f,1,0x968e89);
     for (int s=-1;s<=1;s+=2) {
+        box(s*31,4,-29,48,8,5,0x928b8a);
+        box(s*6,3.9f,-28,2,7.8f,7,0xaba3a0);
         box(s*34,3.5f,6,4,7,65,0x908889);
         for (int i=-12;i<19;i++) box(s*32.6f,7.4f,i*2,1,1,1.2f,0x968e89);
     }
     glDisable(GL_TEXTURE_2D);
     for (int s=-1;s<=1;s+=2) {
         tower(s*21,8,4.35f);
-        box(s*2.45f,3.9f,-24.32f,4.87f,7.8f,.36f,red);
         box(s*5.22f,4,-24,.68f,8.1f,1,0x76211b);
-        for (int i=0;i<8;i++) {
-            float x=s*(.32f+.6f*i);
-            box(x,3.9f,-24.1f,.553f,7.76f,.12f,i%2?0xbf3223:0xac291e);
-            for (int j=0;j<8;j++) box(x,.59f+.93f*j,-23.98f,.145f,.145f,.14f,brass);
+        for (int i=0;i<5;i++) {
+            float z=-31.9f-4.2f*i;
+            box(s*5.7f,2.6f,z,.48f,5.2f,.48f,red);
+            box(s*5.7f,4.93f,z,.74f,.31f,.74f,brass);
+            box(s*5.7f,5.4f,z,3.6f,.42f,4.2f,tile);
+            box(s*4.5f,4.28f,z,.49f,.97f,.49f,0xed421b);
         }
-        for (int j=0;j<3;j++) box(s*2.46f,.25f+3.6f*j,-24,4.88f,.21f,.15f,tile);
-        box(.68f*s,3.76f,-23.84f,.6f,.67f,.19f,brass);
     }
+    glPushMatrix();
+    glTranslatef(0,0,-19);
+    tower(0,0,5.4f);
+    glPopMatrix();
     box(0,8.12f,-24,11.6f,.66f,.96f,red);
     box(0,8.55f,-24,12,.19f,1.14f,brass);
     tower(0,10,6.4f);
@@ -357,7 +387,7 @@ void scene_fortress_init(void) {
     if (!wglGetCurrentContext()) return;
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     make_stone();
-    scenery=glGenLists(2);
+    scenery=glGenLists(4);
     if (scenery) {
         glNewList(scenery,GL_COMPILE);
         fortress();
@@ -365,6 +395,11 @@ void scene_fortress_init(void) {
         glNewList(scenery+1,GL_COMPILE);
         grove();
         glEndList();
+        for (int i=0;i<2;i++) {
+            glNewList(scenery+2+i,GL_COMPILE);
+            gate_leaf(i?1:-1);
+            glEndList();
+        }
     }
     glPopAttrib();
 }
@@ -382,7 +417,7 @@ void scene_fortress_update(float dt) {
     }
 }
 
-void scene_fortress_render(const CameraState *cam) {
+static void render_fortress(const CameraState *cam,float open) {
     if (!wglGetCurrentContext()) return;
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     glMatrixMode(GL_MODELVIEW);
@@ -406,6 +441,7 @@ void scene_fortress_render(const CameraState *cam) {
     glTexEnvi(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,GL_MODULATE);
     if (scenery) glCallList(scenery);
     else fortress();
+    gates(open);
     banners();
     if (scenery) glCallList(scenery+1);
     else grove();
@@ -425,9 +461,137 @@ void scene_fortress_render(const CameraState *cam) {
     glPopAttrib();
 }
 
+void scene_fortress_render(const CameraState *cam) {
+    render_fortress(cam,0);
+}
+
+/* 倒地姿勢只用於敗北鏡頭。 */
+void character_lubu_render_fall(const PlayerState *player,float seconds);
+
+static float ease(float t,float start,float end) {
+    float x=engine_clampf((t-start)/(end-start),0,1);
+    return x*x*(3-2*x);
+}
+
+static void sunlight(float open,float t) {
+    if (open<=0) return;
+    float width=4.9f*(1-cosf(open*1.501f));
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE);
+    glDepthMask(GL_FALSE);
+    glBegin(GL_QUADS);
+    for (int i=0;i<12;i++) {
+        float x=width*(i-5.5f)/6.f,w=width/12.f;
+        float light=.12f+.065f*sinf(i*37+t*2);
+        glColor4f(1,.61f,.18f,light);
+        glVertex3f(x-w,7.7f,-24.55f);
+        glVertex3f(x+w,7.7f,-24.55f);
+        glColor4f(1,.4f,.12f,0);
+        glVertex3f((x+w)*1.7f+.8f,.02f,-16);
+        glVertex3f((x-w)*1.7f+.8f,.02f,-16);
+    }
+    glColor4f(1,.68f,.23f,.54f);
+    glVertex3f(-width,.019f,-24);
+    glVertex3f(width,.019f,-24);
+    glColor4f(1,.43f,.1f,0);
+    glVertex3f(1.7f*width,.019f,-15);
+    glVertex3f(-1.7f*width,.019f,-15);
+    glEnd();
+    glBegin(GL_TRIANGLES);
+    for (int i=0;i<112;i++) {
+        float x=width*sinf(31*i+t*.37f);
+        float y=fmodf(7.51f*i+t*(.5f+.1f*(i%6)),7.7f);
+        float z=-25+4*cosf(i*9.f);
+        float r=.024f+.014f*sinf(i+t*4);
+        glColor4f(1,.76f,.29f,open*sinf(y*.407f));
+        glVertex3f(x-r,y,z); glVertex3f(x+r,y,z); glVertex3f(x,y+2*r,z);
+    }
+    glEnd();
+    glDepthMask(GL_TRUE);
+}
+
+static void cinema_frame(float t,bool defeat) {
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    float shade=defeat?.58f*ease(t,1.95f,3.2f):.28f*ease(t,3,3.8f);
+    float flash=defeat?.33f*(1-ease(fabsf(t-1.99f),0,.25f)):
+                       .22f*(1-ease(fabsf(t-1.28f),0,.52f));
+    glColor4f(1,defeat?.05f:.79f,defeat?.03f:.35f,flash);
+    glRectf(-1,-1,1,1);
+    glColor4f(.07f,.012f,.012f,shade);
+    glRectf(-1,-1,1,1);
+    float bar=.092f*ease(t,0,.41f);
+    glColor4f(0,0,0,1);
+    glRectf(-1,-1,1,-1+bar);
+    glRectf(-1,1-bar,1,1);
+}
+
+/* 在固定管線繪製階段取代一般戰場。傳入戰鬥座標的玩家與結局實秒；
+   回傳 true 後才開始更新並繪製既有結算 HUD。 */
+bool scene_fortress_render_ending(const PlayerState *player,float seconds) {
+    bool defeat=player->hp<=0;
+    float duration=defeat?3.2f:3.8f;
+    float t=engine_clampf(seconds,0,duration);
+    if (!wglGetCurrentContext()) return seconds>=duration;
+    CameraState cam={0};
+    PlayerState hero=*player;
+    float open=ease(t,.46f,2.96f);
+    if (defeat) {
+        float orbit=ease(t,0,3.17f),sink=ease(t,.32f,2.24f);
+        float angle=player->yaw+1.02f+.49f*orbit;
+        float distance=4.15f-1.22f*orbit;
+        float impact=.055f*sinf(66*t)*(1-ease(fabsf(t-1.99f),0,.22f));
+        /* 靠牆時只將鏡頭內的替身往場內移，留出環繞運鏡空間。 */
+        hero.position.x=engine_clampf(hero.position.x,-27.5f,27.5f);
+        float min_z=fabsf(hero.position.x)<11.6f ? -19.f:-22.f;
+        hero.position.z=fmaxf(hero.position.z,min_z);
+        hero.yaw+=ENGINE_PI;
+        hero.position.y*=1-ease(t,0,.52f);
+        cam.target=hero.position;
+        cam.target.y+=1.12f-.85f*sink;
+        cam.target.x+=sinf(player->yaw)*.23f*sink;
+        cam.target.z+=cosf(player->yaw)*.23f*sink;
+        cam.position=vec3_add(cam.target,(Vec3){sinf(angle)*distance,
+                              .52f+1.52f*orbit+impact,cosf(angle)*distance});
+        cam.fov_deg=43.f;
+    } else {
+        float push=ease(t,0,3.8f);
+        cam.position=(Vec3){1.65f*(1-push),2.1f+1.15f*push,-3.5f-11.8f*push};
+        cam.target=(Vec3){0,5.24f-1.65f*push,-24.4f};
+        cam.fov_deg=52.f-3*push;
+    }
+    Mat4 projection=mat4_perspective(cam.fov_deg,16.f/9.f,.08f,155);
+    Mat4 view=mat4_look_at(cam.position,cam.target,(Vec3){0,1,0});
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadMatrixf(projection.m);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadMatrixf(view.m);
+    render_fortress(&cam,defeat?0:open);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    if (defeat) character_lubu_render_fall(&hero,t);
+    else sunlight(open,t);
+    cinema_frame(t,defeat);
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glPopAttrib();
+    return seconds>=duration;
+}
+
 void scene_fortress_shutdown(void) {
     if (wglGetCurrentContext()) {
-        if (scenery) glDeleteLists(scenery,2);
+        if (scenery) glDeleteLists(scenery,4);
         if (stone) glDeleteTextures(1,&stone);
     }
     scenery=stone=0;
