@@ -129,6 +129,7 @@ typedef struct {
     bool attack_queued;
     bool swing_hit_applied;
     bool ult_detonated;
+    float action_elapsed;
     float combo_window_timer;
     float auto_ult_cooldown;
     float auto_retarget_timer;
@@ -766,6 +767,8 @@ static void update_enemies(GameState *state, float dt) {
 static void start_melee_attack(GameState *state, int combo_step) {
     PlayerState *p = &state->player;
     p->combo_step = combo_step;
+    p->action_timer = 0.0f;
+    g_ctx.action_elapsed = 0.0f;
     g_ctx.swing_hit_applied = false;
     g_ctx.attack_queued = false;
 
@@ -774,7 +777,6 @@ static void start_melee_attack(GameState *state, int combo_step) {
 
     if (combo_step == 1) {
         p->action = PLAYER_ATTACK_1;
-        p->action_timer = 0.34f;
         p->velocity.x = fx * 9.5f;
         p->velocity.z = fz * 9.5f;
         spawn_slash_arc(p->position, p->yaw, -1.55f, 1.45f, 1.8f, 5.4f,
@@ -784,7 +786,6 @@ static void start_melee_attack(GameState *state, int combo_step) {
         ui_audio_play_sfx(SFX_SLASH);
     } else if (combo_step == 2) {
         p->action = PLAYER_ATTACK_2;
-        p->action_timer = 0.36f;
         p->velocity.x = fx * 11.0f;
         p->velocity.z = fz * 11.0f;
         spawn_slash_arc(p->position, p->yaw, 1.65f, -1.65f, 1.9f, 6.0f,
@@ -794,7 +795,6 @@ static void start_melee_attack(GameState *state, int combo_step) {
         ui_audio_play_sfx(SFX_SLASH);
     } else {
         p->action = PLAYER_ATTACK_3;
-        p->action_timer = 0.48f;
         p->velocity.x = fx * 13.5f;
         p->velocity.z = fz * 13.5f;
         /* Full 360-degree Sky Piercer whirlwind cleave */
@@ -811,7 +811,8 @@ static void start_melee_attack(GameState *state, int combo_step) {
 static void start_inferno_ultimate(GameState *state) {
     PlayerState *p = &state->player;
     p->action = PLAYER_ULTIMATE_INFERNO;
-    p->action_timer = 1.35f;
+    p->action_timer = 0.0f;
+    g_ctx.action_elapsed = 0.0f;
     p->combo_step = 0;
     p->ult_charge = 0.0f;
     p->velocity.x = 0.0f;
@@ -1126,13 +1127,14 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
     /* Active PlayerAction state machine */
     if (p->action == PLAYER_ULTIMATE_INFERNO) {
         /* Use raw_dt for cinematic timeline so slow-motion duration stays crisp */
-        p->action_timer -= raw_dt;
-        float elapsed = 1.35f - p->action_timer;
+        g_ctx.action_elapsed += raw_dt;
+        float elapsed = g_ctx.action_elapsed;
+        p->action_timer = elapsed * (1.50f / 1.35f);
 
         if (elapsed < 0.45f) {
-            /* Phase 1: dramatic zoom-in & slow-motion buildup */
+            /* Phase 1: dramatic zoom-in (positive zoom_offset) & slow-motion buildup */
             float t = clampf(elapsed / 0.45f, 0.0f, 1.0f);
-            state->camera.zoom_offset = lerpf(state->camera.zoom_offset, -3.8f, clampf(raw_dt * 10.0f, 0.0f, 1.0f));
+            state->camera.zoom_offset = lerpf(state->camera.zoom_offset, 3.8f, clampf(raw_dt * 10.0f, 0.0f, 1.0f));
             state->combat.time_scale = lerpf(state->combat.time_scale, 0.20f, clampf(raw_dt * 12.0f, 0.0f, 1.0f));
             state->camera.shake_intensity = clampf(state->camera.shake_intensity + raw_dt * 0.4f * t, 0.0f, 0.35f);
 
@@ -1155,9 +1157,10 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
             state->combat.time_scale = lerpf(state->combat.time_scale, 1.0f, clampf(raw_dt * 5.0f, 0.0f, 1.0f));
         }
 
-        if (p->action_timer <= 0.0f) {
+        if (elapsed >= 1.35f) {
             p->action = PLAYER_IDLE;
             p->action_timer = 0.0f;
+            g_ctx.action_elapsed = 0.0f;
             state->camera.zoom_offset = 0.0f;
             state->combat.time_scale = 1.0f;
         }
@@ -1172,9 +1175,12 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
 
         float total_dur = (p->action == PLAYER_ATTACK_1) ? 0.34f :
                           ((p->action == PLAYER_ATTACK_2) ? 0.36f : 0.48f);
-        float prev_t = p->action_timer;
-        p->action_timer -= sim_dt;
-        float progress = 1.0f - clampf(p->action_timer / total_dur, 0.0f, 1.0f);
+        float lubu_dur = (p->action == PLAYER_ATTACK_1) ? 0.46f :
+                         ((p->action == PLAYER_ATTACK_2) ? 0.52f : 0.68f);
+        float prev_elapsed = g_ctx.action_elapsed;
+        g_ctx.action_elapsed += sim_dt;
+        float progress = clampf(g_ctx.action_elapsed / total_dur, 0.0f, 1.0f);
+        p->action_timer = progress * lubu_dur;
 
         /* Slight steering into swing */
         if (move_len > 0.1f && progress < 0.35f) {
@@ -1201,15 +1207,15 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
         }
 
         /* Trigger hit check at peak swing frame */
-        if (!g_ctx.swing_hit_applied && prev_t > total_dur * 0.55f && p->action_timer <= total_dur * 0.55f) {
+        if (!g_ctx.swing_hit_applied && prev_elapsed < total_dur * 0.45f && g_ctx.action_elapsed >= total_dur * 0.45f) {
             g_ctx.swing_hit_applied = true;
             evaluate_melee_hit(state);
-        } else if (!g_ctx.swing_hit_applied && p->action_timer <= 0.0f) {
+        } else if (!g_ctx.swing_hit_applied && g_ctx.action_elapsed >= total_dur) {
             g_ctx.swing_hit_applied = true;
             evaluate_melee_hit(state);
         }
 
-        if (p->action_timer <= 0.0f) {
+        if (g_ctx.action_elapsed >= total_dur) {
             if (g_ctx.attack_queued) {
                 int next_step = (p->combo_step % 3) + 1;
                 if (move_len > 0.1f) {
@@ -1219,6 +1225,8 @@ static void update_player_and_controls(GameState *state, float sim_dt, float raw
             } else {
                 p->action = (move_len > 0.1f) ? PLAYER_RUN : PLAYER_IDLE;
                 p->action_timer = 0.0f;
+                g_ctx.action_elapsed = 0.0f;
+                g_ctx.swing_hit_applied = false;
                 g_ctx.combo_window_timer = 0.65f;
             }
         }
@@ -1527,6 +1535,7 @@ static void render_batched_enemies_and_shadows(const GameState *state) {
 
     /* Draw all 100-200 enemy soldiers in 1 batched call */
     if (enemy_vert_count > 0) {
+        glEnable(GL_LIGHTING);
         glEnable(GL_COLOR_MATERIAL);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
