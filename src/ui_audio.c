@@ -578,6 +578,12 @@ typedef enum {
     HUD_TEX_COMBO_LABEL,     /* 連擊 */
     HUD_TEX_KILLS_LABEL,     /* 擊破 */
     HUD_TEX_SLASH_SEP,       /* / */
+    HUD_TEX_VICTORY_TITLE,   /* 破城大捷 */
+    HUD_TEX_VICTORY_SUB,     /* 赤霞關攻破・鬼神無雙 */
+    HUD_TEX_DEFEAT_TITLE,    /* 力竭陣亡 */
+    HUD_TEX_DEFEAT_SUB,      /* 呂布戰死赤霞關 */
+    HUD_TEX_MAX_COMBO_LABEL, /* 最高連擊 */
+    HUD_TEX_END_HINT,        /* 按 R 重新挑戰  /  按 ESC 離開 */
     HUD_TEX_DIGIT_0,
     HUD_TEX_DIGIT_1,
     HUD_TEX_DIGIT_2,
@@ -890,8 +896,14 @@ static void init_hud_textures(void) {
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MODE_MANUAL], hdc, L"\x624B\x52D5\x904A\x73A9", 21, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MODE_AUTO],   hdc, L"\x81EA\x52D5\x5C55\x793A", 21, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_COMBO_LABEL], hdc, L"\x9023\x64CA", 38, FW_HEAVY, 3, true);
-    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_KILLS_LABEL], hdc, L"\x64CA\x7834", 21, FW_BOLD, 2, false);
-    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_SLASH_SEP],   hdc, L"/", 24, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_KILLS_LABEL],     hdc, L"\x64CA\x7834", 21, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_SLASH_SEP],       hdc, L"/", 24, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_VICTORY_TITLE],   hdc, L"\x7834\x57CE\x5927\x6377", 96, FW_HEAVY, 4, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_VICTORY_SUB],     hdc, L"\x8D64\x971E\x95DC\x653B\x7834\x30FB\x9B3C\x795E\x7121\x96D9", 34, FW_BOLD, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_TITLE],    hdc, L"\x529B\x7AED\x9663\x4EA1", 96, FW_HEAVY, 4, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_SUB],      hdc, L"\x5442\x5E03\x6230\x6B7B\x8D64\x971E\x95DC", 34, FW_BOLD, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MAX_COMBO_LABEL], hdc, L"\x6700\x9AD8\x9023\x64CA", 28, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_END_HINT],        hdc, L"\x6309 R \x91CD\x65B0\x6311\x6230  /  \x6309 ESC \x96E2\x958B", 26, FW_BOLD, 2, false);
 
     for (int d = 0; d < 10; ++d) {
         wchar_t digit_str[2];
@@ -928,6 +940,7 @@ static void shutdown_hud_textures(void) {
 
 #define HUD_VIRTUAL_W 1920.0f
 #define HUD_VIRTUAL_H 1080.0f
+#define HUD_STAGE_CLEAR_KILLS 150u
 
 typedef struct {
     bool initialized;
@@ -938,6 +951,7 @@ typedef struct {
     bool ult_uses_100_scale;
     uint32_t prev_combo;
     uint32_t displayed_combo;
+    uint32_t max_combo;
     float combo_pop_time;
     float combo_scale;
     float combo_flash;
@@ -946,6 +960,7 @@ typedef struct {
     GameMode prev_mode;
     float mode_flash;
     float low_hp_pulse;
+    float end_overlay_alpha;
 } HudAnimState;
 
 static HudAnimState g_hud_anim;
@@ -1295,13 +1310,20 @@ static void render_top_left_panel(const GameState *state) {
                             1.0f, 0.55f + 0.45f * full_pulse, 0.16f + 0.30f * full_pulse, 1.0f);
     }
 
-    /* 右下擊破數（擊破 XXX） */
+    /* 右下擊破數（擊破 XXX / 150） */
+    float goal_num_w = measure_number_width(HUD_STAGE_CLEAR_KILLS, 0.22f, 0.78f);
+    float kill_slash_w = (float)g_hud_tex[HUD_TEX_SLASH_SEP].draw_w * 0.72f;
     float kills_num_w = measure_number_width(state->combat.kill_count, 0.24f, 0.78f);
     float kills_lbl_w = (float)g_hud_tex[HUD_TEX_KILLS_LABEL].draw_w * 0.82f;
-    draw_hud_tex_scaled(HUD_TEX_KILLS_LABEL, hp_num_right - kills_num_w - kills_lbl_w - 4.0f,
-                        ult_label_y + 1.0f, 0.82f, 0.92f, 0.72f, 0.32f, 0.95f);
-    draw_hud_number(state->combat.kill_count, hp_num_right - kills_num_w,
-                    ult_label_y + 2.0f, 0.24f, 0.78f, 1.0f, 0.88f, 0.44f, 1.0f);
+    float total_kills_w = kills_lbl_w + 4.0f + kills_num_w + kill_slash_w + goal_num_w;
+    float kx = hp_num_right - total_kills_w;
+    draw_hud_tex_scaled(HUD_TEX_KILLS_LABEL, kx, ult_label_y + 1.0f, 0.82f, 0.92f, 0.72f, 0.32f, 0.95f);
+    kx += kills_lbl_w + 4.0f;
+    draw_hud_number(state->combat.kill_count, kx, ult_label_y + 2.0f, 0.24f, 0.78f, 1.0f, 0.88f, 0.44f, 1.0f);
+    kx += kills_num_w;
+    draw_hud_tex_scaled(HUD_TEX_SLASH_SEP, kx, ult_label_y + 2.0f, 0.72f, 0.78f, 0.62f, 0.32f, 0.85f);
+    kx += kill_slash_w;
+    draw_hud_number(HUD_STAGE_CLEAR_KILLS, kx, ult_label_y + 3.0f, 0.22f, 0.78f, 0.88f, 0.74f, 0.44f, 0.85f);
 
     if (ult_full) {
         /* 滿格炎爆外發光光暈 */
@@ -1507,6 +1529,104 @@ static void render_combo_panel(const GameState *state) {
                          0.90f, 0.70f, 0.24f, 0.85f * alpha);
 }
 
+static void render_end_screen(const GameState *state) {
+    bool defeated = (state->player.hp <= 0.0f);
+    bool victorious = (!defeated && state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS);
+    float a = g_hud_anim.end_overlay_alpha;
+    if ((!defeated && !victorious) || a <= 0.005f) {
+        return;
+    }
+
+    float ease = 1.0f - (1.0f - a) * (1.0f - a);
+    float pulse = 0.5f + 0.5f * sinf(g_hud_anim.time * 4.5f);
+
+    /* 1. 全螢幕暗幕（勝利為黑金暮色，敗北為墨黑血紅） */
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    if (victorious) {
+        glColor4f(0.06f, 0.03f, 0.01f, 0.76f * ease);
+        glVertex2f(0.0f, 0.0f);
+        glVertex2f(HUD_VIRTUAL_W, 0.0f);
+        glColor4f(0.14f, 0.05f, 0.02f, 0.84f * ease);
+        glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H);
+        glVertex2f(0.0f, HUD_VIRTUAL_H);
+    } else {
+        glColor4f(0.09f, 0.01f, 0.01f, 0.80f * ease);
+        glVertex2f(0.0f, 0.0f);
+        glVertex2f(HUD_VIRTUAL_W, 0.0f);
+        glColor4f(0.22f, 0.02f, 0.02f, 0.88f * ease);
+        glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H);
+        glVertex2f(0.0f, HUD_VIRTUAL_H);
+    }
+    glEnd();
+
+    /* 2. 中央黑紅金戰報儀仗底板 */
+    const float card_w = 980.0f;
+    const float card_h = 480.0f;
+    const float card_x = (HUD_VIRTUAL_W - card_w) * 0.5f;
+    const float card_y = (HUD_VIRTUAL_H - card_h) * 0.5f;
+
+    draw_chamfer_panel(card_x, card_y, card_w, card_h, 42.0f,
+                       0.06f, 0.03f, 0.03f, 0.92f * ease);
+    draw_slanted_bar(card_x + 24.0f, card_y + 18.0f, card_w - 64.0f, 6.0f, 0.0f,
+                     victorious ? 0.92f : 0.75f, victorious ? 0.68f : 0.08f, 0.12f, 0.95f * ease,
+                     victorious ? 1.0f : 0.45f, victorious ? 0.90f : 0.05f, 0.25f, 0.95f * ease);
+    draw_gold_corner_frame(card_x, card_y, card_w, card_h, 42.0f, ease);
+
+    /* 3. 大型書法標題（破城大捷 / 力竭陣亡） */
+    HudTexId title_id = victorious ? HUD_TEX_VICTORY_TITLE : HUD_TEX_DEFEAT_TITLE;
+    HudTexId sub_id = victorious ? HUD_TEX_VICTORY_SUB : HUD_TEX_DEFEAT_SUB;
+    float title_scale = (1.16f - 0.16f * ease) * 1.15f;
+    float tw = (float)g_hud_tex[title_id].draw_w * title_scale;
+    float th = (float)g_hud_tex[title_id].draw_h * title_scale;
+    float tx = (HUD_VIRTUAL_W - tw) * 0.5f;
+    float ty = card_y + 52.0f;
+
+    if (victorious) {
+        draw_hud_tex_scaled(title_id, tx, ty, title_scale,
+                            1.0f, 0.84f + 0.12f * pulse, 0.28f + 0.18f * pulse, ease);
+    } else {
+        draw_hud_tex_scaled(title_id, tx, ty, title_scale,
+                            0.96f, 0.16f + 0.08f * pulse, 0.12f, ease);
+    }
+
+    float sw = (float)g_hud_tex[sub_id].draw_w * 1.0f;
+    float sx = (HUD_VIRTUAL_W - sw) * 0.5f;
+    float sy = ty + th + 6.0f;
+    draw_hud_tex_scaled(sub_id, sx, sy, 1.0f,
+                        victorious ? 1.0f : 0.92f,
+                        victorious ? 0.88f : 0.72f,
+                        victorious ? 0.58f : 0.66f,
+                        0.95f * ease);
+
+    /* 4. 戰績統計列（擊破數 & 最高連擊） */
+    float stats_y = card_y + 278.0f;
+    float k_lbl_w = (float)g_hud_tex[HUD_TEX_KILLS_LABEL].draw_w * 1.25f;
+    float k_num_w = measure_number_width(state->combat.kill_count, 0.42f, 0.78f);
+    float k_total_w = k_lbl_w + 14.0f + k_num_w;
+    float k_start_x = card_x + card_w * 0.28f - k_total_w * 0.5f;
+    draw_hud_tex_scaled(HUD_TEX_KILLS_LABEL, k_start_x, stats_y + 10.0f, 1.25f,
+                        0.95f, 0.78f, 0.40f, ease);
+    draw_hud_number(state->combat.kill_count, k_start_x + k_lbl_w + 14.0f, stats_y,
+                    0.42f, 0.78f, 1.0f, 0.90f, 0.42f, ease);
+
+    float c_lbl_w = (float)g_hud_tex[HUD_TEX_MAX_COMBO_LABEL].draw_w * 1.0f;
+    float c_num_w = measure_number_width(g_hud_anim.max_combo, 0.42f, 0.78f);
+    float c_total_w = c_lbl_w + 14.0f + c_num_w;
+    float c_start_x = card_x + card_w * 0.72f - c_total_w * 0.5f;
+    draw_hud_tex_scaled(HUD_TEX_MAX_COMBO_LABEL, c_start_x, stats_y + 8.0f, 1.0f,
+                        0.95f, 0.78f, 0.40f, ease);
+    draw_hud_number(g_hud_anim.max_combo, c_start_x + c_lbl_w + 14.0f, stats_y,
+                    0.42f, 0.78f, 1.0f, 0.84f, 0.30f, ease);
+
+    /* 5. 重玩／離開提示 */
+    float hw = (float)g_hud_tex[HUD_TEX_END_HINT].draw_w * 1.0f;
+    float hx = (HUD_VIRTUAL_W - hw) * 0.5f;
+    float hy = card_y + card_h - 86.0f;
+    draw_hud_tex_scaled(HUD_TEX_END_HINT, hx, hy, 1.0f,
+                        1.0f, 0.90f, 0.62f, (0.65f + 0.35f * pulse) * ease);
+}
+
 /* =========================================================================
  * 公開介面實作
  * ========================================================================= */
@@ -1617,8 +1737,17 @@ void ui_audio_update(const GameState *state, float dt) {
     }
     g_hud_anim.mode_flash = fmaxf(0.0f, g_hud_anim.mode_flash - step * 2.8f);
 
+    /* 重新開始對戰時同步歸零統計與結算畫面 */
+    if (state->combat.kill_count == 0u && state->combat.combo_count == 0u && state->elapsed_time < 0.25f) {
+        g_hud_anim.max_combo = 0u;
+        g_hud_anim.end_overlay_alpha = 0.0f;
+    }
+
     /* 連擊數增加時觸發彈性放大跳動動畫與金光爆閃 */
     uint32_t combo = state->combat.combo_count;
+    if (combo > g_hud_anim.max_combo) {
+        g_hud_anim.max_combo = combo;
+    }
     if (combo > g_hud_anim.prev_combo) {
         g_hud_anim.displayed_combo = combo;
         g_hud_anim.combo_pop_time = 0.0f;
@@ -1646,6 +1775,14 @@ void ui_audio_update(const GameState *state, float dt) {
     /* 瀕危低血量脈動強度（血量低於 30% 時啟動） */
     float target_low = (hp_ratio < 0.30f) ? ((0.30f - hp_ratio) / 0.30f) : 0.0f;
     g_hud_anim.low_hp_pulse += (target_low - g_hud_anim.low_hp_pulse) * (1.0f - expf(-step * 6.0f));
+
+    /* 破關勝利 / 力竭陣亡結算畫面淡入動畫 */
+    bool is_end = (state->player.hp <= 0.0f) || (state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS);
+    if (is_end) {
+        g_hud_anim.end_overlay_alpha = clampf(g_hud_anim.end_overlay_alpha + step * 2.2f, 0.0f, 1.0f);
+    } else {
+        g_hud_anim.end_overlay_alpha = clampf(g_hud_anim.end_overlay_alpha - step * 4.0f, 0.0f, 1.0f);
+    }
 }
 
 void ui_audio_render_hud(const GameState *state) {
@@ -1694,6 +1831,7 @@ void ui_audio_render_hud(const GameState *state) {
     render_low_hp_vignette();
     render_top_left_panel(state);
     render_combo_panel(state);
+    render_end_screen(state);
 
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
