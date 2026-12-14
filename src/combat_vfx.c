@@ -17,10 +17,11 @@
 
 /* Battlefield & crowd configuration */
 #define ARENA_HALF_EXTENT 42.0f
-#define STAGE_CLEAR_KILL_GOAL 150u
+#define STAGE_CLEAR_KILL_GOAL 300u
 #define TARGET_ENEMY_COUNT 168
 #define MIN_ENEMY_COUNT 140
-#define ENEMY_MAX_HP 100.0f
+#define ENEMY_MAX_HP 220.0f
+#define FORTRESS_TREE_COUNT 18
 #define ENEMY_SEPARATION_RADIUS 1.25f
 #define PLAYER_SEPARATION_RADIUS 1.15f
 #define GRAVITY_ACCEL -28.0f
@@ -188,7 +189,44 @@ static float clampf(float v, float lo, float hi) {
     return v;
 }
 
+static void resolve_solid_trees(Vec3 *pos, Vec3 *vel, float radius, float bounce) {
+    /* Exact tree trunk coordinates & scale matching src/scene_fortress.c grove() */
+    for (int i = 0; i < FORTRESS_TREE_COUNT; ++i) {
+        float tx = ((i % 2) ? 1.0f : -1.0f) * (19.0f + 6.0f * sinf((float)i * 2.7f));
+        float tz = -19.0f + 5.2f * (float)(i / 2);
+        float h = 0.93f + 0.24f * cosf((float)i * 3.7f);
+        float trunk_r = 0.62f * h;
+        float min_dist = trunk_r + radius;
+
+        float dx = pos->x - tx;
+        float dz = pos->z - tz;
+        float dist_sq = dx * dx + dz * dz;
+        if (dist_sq < min_dist * min_dist) {
+            float dist = sqrtf(dist_sq);
+            float nx, nz;
+            if (dist > 1e-4f) {
+                nx = dx / dist;
+                nz = dz / dist;
+            } else {
+                nx = (tx >= 0.0f) ? -1.0f : 1.0f;
+                nz = 0.0f;
+            }
+            pos->x = tx + nx * min_dist;
+            pos->z = tz + nz * min_dist;
+            if (vel) {
+                float vn = vel->x * nx + vel->z * nz;
+                if (vn < 0.0f) {
+                    vel->x -= (1.0f + bounce) * vn * nx;
+                    vel->z -= (1.0f + bounce) * vn * nz;
+                }
+            }
+        }
+    }
+}
+
 static void confine_to_fortress(Vec3 *pos, Vec3 *vel, float radius, float bounce) {
+    resolve_solid_trees(pos, vel, radius, bounce);
+
     const float min_x = -32.0f + radius;
     const float max_x =  32.0f - radius;
     const float max_z =  38.0f - radius;

@@ -209,6 +209,15 @@ static void test_fortress_wall_collision_bounds(void) {
     }
     assert(state.player.position.x <= 32.0f - 0.85f + 0.01f);
 
+    /* Verify solid maple tree collision (tree i=0 is at x=-19.0, z=-19.0) */
+    state.player.position = (Vec3){-19.0f, 0.0f, -19.0f};
+    state.player.action = PLAYER_IDLE;
+    state.player.velocity = (Vec3){0.0f, 0.0f, 0.0f};
+    step_simulation(&state, fixed_dt);
+    float tdx = state.player.position.x - (-19.0f);
+    float tdz = state.player.position.z - (-19.0f);
+    assert(sqrtf(tdx * tdx + tdz * tdz) >= 1.2f);
+
     shutdown_headless_game();
     printf("[PASS] test_fortress_wall_collision_bounds\n");
 }
@@ -230,10 +239,10 @@ static void test_hp_no_lock_and_victory_defeat_states(void) {
     }
     assert(state.player.hp <= 0.0f);
 
-    /* 2. Verify Victory slow-mo state when kill_count reaches stage clear goal */
+    /* 2. Verify Victory slow-mo state when kill_count reaches stage clear goal (300) */
     character_lubu_init(&state.player);
     combat_init(&state);
-    state.combat.kill_count = 150u;
+    state.combat.kill_count = 300u;
     for (int f = 0; f < 60; ++f) {
         step_simulation(&state, fixed_dt);
         assert_state_sane(&state);
