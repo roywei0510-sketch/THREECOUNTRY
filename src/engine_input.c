@@ -4,6 +4,7 @@
 
 typedef struct {
     bool keys[256];
+    bool bomb_pressed;
     bool prev_keys[256];
     bool lmb;
     bool prev_lmb;
@@ -30,6 +31,7 @@ void engine_input_begin_frame(void) {
     memcpy(s_in.prev_keys, s_in.keys, sizeof(s_in.keys));
     s_in.prev_lmb = s_in.lmb;
     s_in.lmb_clicked_event = false;
+    s_in.bomb_pressed = false;
     s_in.prev_rmb = s_in.rmb;
     s_in.prev_async_r = s_in.async_r;
     s_in.mouse_dx = 0.0f;
@@ -54,6 +56,7 @@ bool engine_input_handle_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     switch (msg) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
+            if (wparam == VK_F1 && !(lparam & (1L << 30))) s_in.bomb_pressed = true;
             if (wparam < 256) s_in.keys[wparam] = true;
             *out_res = 0;
             return true;
@@ -160,7 +163,11 @@ bool engine_input_was_dodge_pressed(void) {
 }
 
 bool engine_input_was_toggle_mode_pressed(void) {
-    return s_in.keys[VK_F1] && !s_in.prev_keys[VK_F1];
+    return s_in.keys[VK_F2] && !s_in.prev_keys[VK_F2];
+}
+
+bool bomb_key_pressed(void) {
+    return s_in.bomb_pressed;
 }
 
 bool engine_input_was_toggle_record_pressed(void) {
