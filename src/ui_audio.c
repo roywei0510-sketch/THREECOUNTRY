@@ -29,6 +29,12 @@
 #define GL_CLAMP_TO_EDGE 0x812F
 #endif
 
+#ifndef GL_CURRENT_PROGRAM
+#define GL_CURRENT_PROGRAM 0x8B8D
+#endif
+
+typedef void (APIENTRY *PfnGlUseProgram)(GLuint program);
+
 /* =========================================================================
  * 共用數學與音訊常數定義
  * ========================================================================= */
@@ -599,6 +605,8 @@ typedef struct {
 
 static HudTexture g_hud_tex[HUD_TEX_COUNT];
 static bool g_hud_baked = false;
+static PfnGlUseProgram g_gl_use_program = NULL;
+static bool g_gl_procs_loaded = false;
 
 static int next_pow2(int v) {
     int p = 1;
@@ -815,10 +823,25 @@ static void bake_gdi_text_texture(
     DeleteObject(font);
 }
 
+static void load_gl_optional_procs(void) {
+    if (g_gl_procs_loaded) {
+        return;
+    }
+    union {
+        PROC proc;
+        PfnGlUseProgram fn;
+    } converter;
+    converter.proc = wglGetProcAddress("glUseProgram");
+    g_gl_use_program = converter.fn;
+    g_gl_procs_loaded = true;
+}
+
 static void upload_hud_textures_if_ready(void) {
     if (!g_hud_baked || wglGetCurrentContext() == NULL) {
         return;
     }
+
+    load_gl_optional_procs();
 
     for (int i = 0; i < HUD_TEX_COUNT; ++i) {
         HudTexture *t = &g_hud_tex[i];
@@ -900,13 +923,422 @@ static void shutdown_hud_textures(void) {
 }
 
 /* =========================================================================
- * 公開介面（後續提交將接續實作黑紅金古代戰場 HUD 與連擊跳動動畫）
+ * HUD 動畫狀態與黑紅金古代戰場介面渲染（1920x1080 虛擬座標系）
+ * ========================================================================= */
+
+#define HUD_VIRTUAL_W 1920.0f
+#define HUD_VIRTUAL_H 1080.0f
+
+typedef struct {
+    bool initialized;
+    float time;
+    float hp_display;
+    float hp_trail;
+    float ult_display;
+    bool ult_uses_100_scale;
+    uint32_t prev_combo;
+    uint32_t displayed_combo;
+    float combo_pop_time;
+    float combo_scale;
+    float combo_flash;
+    float combo_alpha;
+    float combo_timer_peak;
+    GameMode prev_mode;
+    float mode_flash;
+    float low_hp_pulse;
+} HudAnimState;
+
+static HudAnimState g_hud_anim;
+
+static float compute_hp_ratio(const GameState *state) {
+    float max_hp = (state->player.max_hp > 0.0f) ? state->player.max_hp : 100.0f;
+    return clampf(state->player.hp / max_hp, 0.0f, 1.0f);
+}
+
+static float compute_ult_ratio(const GameState *state) {
+    float raw = state->player.ult_charge;
+    if (raw > 1.05f) {
+        g_hud_anim.ult_uses_100_scale = true;
+    }
+    float ratio = g_hud_anim.ult_uses_100_scale ? (raw * 0.01f) : raw;
+    return clampf(ratio, 0.0f, 1.0f);
+}
+
+static void reset_hud_anim_state(void) {
+    memset(&g_hud_anim, 0, sizeof(g_hud_anim));
+    g_hud_anim.hp_display = 1.0f;
+    g_hud_anim.hp_trail = 1.0f;
+    g_hud_anim.combo_pop_time = 10.0f;
+    g_hud_anim.combo_scale = 1.0f;
+    g_hud_anim.combo_timer_peak = 3.0f;
+}
+
+static void draw_slanted_bar(
+    float x, float y, float w, float h, float slant,
+    float r0, float g0, float b0, float a0,
+    float r1, float g1, float b1, float a1
+) {
+    if (w <= 0.5f) {
+        return;
+    }
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    glColor4f(r0, g0, b0, a0);
+    glVertex2f(x + slant, y);
+    glColor4f(r1, g1, b1, a1);
+    glVertex2f(x + w + slant, y);
+    glVertex2f(x + w, y + h);
+    glColor4f(r0, g0, b0, a0);
+    glVertex2f(x, y + h);
+    glEnd();
+}
+
+static void draw_slanted_outline(
+    float x, float y, float w, float h, float slant,
+    float line_w, float r, float g, float b, float a
+) {
+    glDisable(GL_TEXTURE_2D);
+    glLineWidth(line_w);
+    glColor4f(r, g, b, a);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(x + slant, y);
+    glVertex2f(x + w + slant, y);
+    glVertex2f(x + w, y + h);
+    glVertex2f(x, y + h);
+    glEnd();
+    glLineWidth(1.0f);
+}
+
+static void draw_chamfer_panel(
+    float x, float y, float w, float h, float cut,
+    float r, float g, float b, float a
+) {
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(r, g, b, a);
+    glBegin(GL_POLYGON);
+    glVertex2f(x, y);
+    glVertex2f(x + w, y);
+    glVertex2f(x + w - cut, y + h);
+    glVertex2f(x, y + h);
+    glEnd();
+}
+
+static void draw_gold_corner_frame(float x, float y, float w, float h, float cut, float alpha) {
+    /* 外層暗紅描邊與內層燙金飾框 */
+    glDisable(GL_TEXTURE_2D);
+    glLineWidth(2.0f);
+    glColor4f(0.55f, 0.10f, 0.08f, 0.85f * alpha);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(x - 2.0f, y - 2.0f);
+    glVertex2f(x + w + 2.0f, y - 2.0f);
+    glVertex2f(x + w - cut + 2.0f, y + h + 2.0f);
+    glVertex2f(x - 2.0f, y + h + 2.0f);
+    glEnd();
+
+    glLineWidth(2.0f);
+    glColor4f(0.88f, 0.68f, 0.24f, 0.95f * alpha);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(x, y);
+    glVertex2f(x + w, y);
+    glVertex2f(x + w - cut, y + h);
+    glVertex2f(x, y + h);
+    glEnd();
+
+    /* 左上與左下古代兵器紋金色直角扣飾 */
+    const float c = 16.0f;
+    glLineWidth(3.0f);
+    glColor4f(1.0f, 0.85f, 0.36f, alpha);
+    glBegin(GL_LINES);
+    glVertex2f(x + 4.0f, y + 4.0f);       glVertex2f(x + 4.0f + c, y + 4.0f);
+    glVertex2f(x + 4.0f, y + 4.0f);       glVertex2f(x + 4.0f, y + 4.0f + c);
+    glVertex2f(x + 4.0f, y + h - 4.0f);   glVertex2f(x + 4.0f + c, y + h - 4.0f);
+    glVertex2f(x + 4.0f, y + h - 4.0f);   glVertex2f(x + 4.0f, y + h - 4.0f - c);
+    glEnd();
+    glLineWidth(1.0f);
+}
+
+static void draw_hud_tex_scaled(
+    HudTexId id,
+    float x, float y, float scale,
+    float r, float g, float b, float a
+) {
+    if ((int)id < 0 || (int)id >= HUD_TEX_COUNT) {
+        return;
+    }
+    const HudTexture *t = &g_hud_tex[id];
+    if (!t->uploaded || t->gl_id == 0 || a <= 0.001f) {
+        return;
+    }
+
+    float w = (float)t->draw_w * scale;
+    float h = (float)t->draw_h * scale;
+
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, t->gl_id);
+    glColor4f(r, g, b, a);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.0f, 0.0f);         glVertex2f(x, y);
+    glTexCoord2f(t->u_max, 0.0f);     glVertex2f(x + w, y);
+    glTexCoord2f(t->u_max, t->v_max); glVertex2f(x + w, y + h);
+    glTexCoord2f(0.0f, t->v_max);     glVertex2f(x, y + h);
+    glEnd();
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+static float measure_number_width(uint32_t value, float scale, float advance_factor) {
+    char buf[16];
+    int len = 0;
+    if (value == 0) {
+        buf[len++] = '0';
+    } else {
+        char rev[16];
+        int rlen = 0;
+        while (value > 0 && rlen < 15) {
+            rev[rlen++] = (char)('0' + (value % 10u));
+            value /= 10u;
+        }
+        for (int i = rlen - 1; i >= 0; --i) {
+            buf[len++] = rev[i];
+        }
+    }
+
+    float total_w = 0.0f;
+    for (int i = 0; i < len; ++i) {
+        int d = buf[i] - '0';
+        float dw = (float)g_hud_tex[HUD_TEX_DIGIT_0 + d].draw_w * scale;
+        total_w += (i + 1 < len) ? (dw * advance_factor) : dw;
+    }
+    return total_w;
+}
+
+static void draw_hud_number(
+    uint32_t value,
+    float x, float y, float scale, float advance_factor,
+    float r, float g, float b, float a
+) {
+    char buf[16];
+    int len = 0;
+    if (value == 0) {
+        buf[len++] = '0';
+    } else {
+        char rev[16];
+        int rlen = 0;
+        while (value > 0 && rlen < 15) {
+            rev[rlen++] = (char)('0' + (value % 10u));
+            value /= 10u;
+        }
+        for (int i = rlen - 1; i >= 0; --i) {
+            buf[len++] = rev[i];
+        }
+    }
+
+    float cur_x = x;
+    for (int i = 0; i < len; ++i) {
+        int d = buf[i] - '0';
+        HudTexId tid = (HudTexId)(HUD_TEX_DIGIT_0 + d);
+        draw_hud_tex_scaled(tid, cur_x, y, scale, r, g, b, a);
+        cur_x += (float)g_hud_tex[tid].draw_w * scale * advance_factor;
+    }
+}
+
+static void render_top_left_panel(const GameState *state) {
+    const float px = 38.0f;
+    const float py = 30.0f;
+    const float pw = 620.0f;
+    const float ph = 224.0f;
+    const float cut = 34.0f;
+
+    /* 1. 漆黑戰旗底板 + 暗紅內襯 + 金邊角飾 */
+    draw_chamfer_panel(px + 6.0f, py + 6.0f, pw, ph, cut, 0.02f, 0.01f, 0.01f, 0.55f);
+    draw_chamfer_panel(px, py, pw, ph, cut, 0.06f, 0.04f, 0.04f, 0.84f);
+    /* 頂部暗赤霞色漸層飾條 */
+    draw_slanted_bar(px + 2.0f, py + 2.0f, pw - 6.0f, 6.0f, 0.0f,
+                     0.62f, 0.08f, 0.06f, 0.95f,
+                     0.92f, 0.65f, 0.20f, 0.85f);
+    draw_gold_corner_frame(px, py, pw, ph, cut, 1.0f);
+
+    /* 2. 左上角遊戲標題「赤霞關・破城之戰」與赤金菱形印記 */
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(0.82f, 0.14f, 0.10f, 0.95f);
+    glBegin(GL_POLYGON);
+    glVertex2f(px + 26.0f, py + 28.0f);
+    glVertex2f(px + 37.0f, py + 39.0f);
+    glVertex2f(px + 26.0f, py + 50.0f);
+    glVertex2f(px + 15.0f, py + 39.0f);
+    glEnd();
+    glColor4f(1.0f, 0.84f, 0.34f, 0.95f);
+    glLineWidth(1.5f);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(px + 26.0f, py + 28.0f);
+    glVertex2f(px + 37.0f, py + 39.0f);
+    glVertex2f(px + 26.0f, py + 50.0f);
+    glVertex2f(px + 15.0f, py + 39.0f);
+    glEnd();
+    glLineWidth(1.0f);
+
+    draw_hud_tex_scaled(HUD_TEX_TITLE, px + 44.0f, py + 12.0f, 0.94f, 1.0f, 0.86f, 0.36f, 1.0f);
+
+    /* 標題下方燙金分隔線 */
+    draw_slanted_bar(px + 20.0f, py + 72.0f, pw - 66.0f, 2.0f, 0.0f,
+                     0.95f, 0.76f, 0.28f, 0.90f,
+                     0.55f, 0.10f, 0.08f, 0.25f);
+
+    /* 3. 目前模式印章（手動遊玩／自動展示） */
+    bool is_auto = (state->mode == GAME_MODE_AUTO_DEMO);
+    float badge_x = px + 432.0f;
+    float badge_y = py + 22.0f;
+    float badge_w = 140.0f;
+    float badge_h = 38.0f;
+    float mode_glow = g_hud_anim.mode_flash;
+    float auto_pulse = is_auto ? (0.5f + 0.5f * sinf(g_hud_anim.time * 4.2f)) : 0.0f;
+
+    if (is_auto) {
+        draw_slanted_bar(badge_x, badge_y, badge_w, badge_h, 8.0f,
+                         0.44f + 0.25f * mode_glow, 0.24f + 0.20f * auto_pulse, 0.04f, 0.92f,
+                         0.24f + 0.25f * mode_glow, 0.12f + 0.10f * auto_pulse, 0.03f, 0.92f);
+        draw_slanted_outline(badge_x, badge_y, badge_w, badge_h, 8.0f, 1.8f,
+                             1.0f, 0.84f, 0.34f, 0.95f);
+        draw_hud_tex_scaled(HUD_TEX_MODE_AUTO, badge_x + 18.0f, badge_y + 2.0f, 0.86f,
+                            1.0f, 0.92f, 0.55f, 1.0f);
+    } else {
+        draw_slanted_bar(badge_x, badge_y, badge_w, badge_h, 8.0f,
+                         0.46f + 0.25f * mode_glow, 0.07f, 0.06f, 0.92f,
+                         0.22f + 0.20f * mode_glow, 0.03f, 0.03f, 0.92f);
+        draw_slanted_outline(badge_x, badge_y, badge_w, badge_h, 8.0f, 1.8f,
+                             0.92f, 0.72f, 0.26f, 0.92f);
+        draw_hud_tex_scaled(HUD_TEX_MODE_MANUAL, badge_x + 18.0f, badge_y + 2.0f, 0.86f,
+                            1.0f, 0.92f, 0.78f, 1.0f);
+    }
+
+    /* 4. 呂布生命條（黑槽 + 延遲金紅扣血殘影 + 鮮赤主血條 + 金色刻度） */
+    float bar_x = px + 24.0f;
+    float bar_w = 528.0f;
+    float hp_label_y = py + 78.0f;
+    float hp_bar_y = py + 112.0f;
+    float hp_bar_h = 22.0f;
+    float slant = 10.0f;
+
+    draw_hud_tex_scaled(HUD_TEX_LUBU_HP, bar_x, hp_label_y, 0.86f, 1.0f, 0.90f, 0.74f, 1.0f);
+
+    /* 右側顯示精確血量數值 */
+    uint32_t cur_hp_int = (uint32_t)(fmaxf(0.0f, state->player.hp) + 0.5f);
+    uint32_t max_hp_int = (uint32_t)(((state->player.max_hp > 0.0f) ? state->player.max_hp : 100.0f) + 0.5f);
+    float num_scale = 0.24f;
+    float max_w = measure_number_width(max_hp_int, num_scale, 0.72f);
+    float slash_w = (float)g_hud_tex[HUD_TEX_SLASH_SEP].draw_w * 0.78f;
+    float cur_w = measure_number_width(cur_hp_int, num_scale, 0.72f);
+    float hp_num_right = bar_x + bar_w + slant;
+    float hp_num_y = hp_label_y + 2.0f;
+
+    draw_hud_number(max_hp_int, hp_num_right - max_w, hp_num_y, num_scale, 0.72f,
+                    0.82f, 0.72f, 0.54f, 0.92f);
+    draw_hud_tex_scaled(HUD_TEX_SLASH_SEP, hp_num_right - max_w - slash_w, hp_label_y + 1.0f, 0.78f,
+                        0.82f, 0.65f, 0.30f, 0.85f);
+    draw_hud_number(cur_hp_int, hp_num_right - max_w - slash_w - cur_w, hp_num_y, num_scale, 0.72f,
+                    1.0f, 0.92f, 0.75f, 1.0f);
+
+    draw_slanted_bar(bar_x, hp_bar_y, bar_w, hp_bar_h, slant,
+                     0.09f, 0.03f, 0.03f, 0.95f,
+                     0.04f, 0.02f, 0.02f, 0.95f);
+
+    if (g_hud_anim.hp_trail > g_hud_anim.hp_display + 0.002f) {
+        draw_slanted_bar(bar_x + 2.0f, hp_bar_y + 2.0f, (bar_w - 4.0f) * g_hud_anim.hp_trail, hp_bar_h - 4.0f, slant,
+                         0.85f, 0.56f, 0.14f, 0.90f,
+                         1.0f, 0.78f, 0.28f, 0.90f);
+    }
+
+    if (g_hud_anim.hp_display > 0.002f) {
+        float fill_w = (bar_w - 4.0f) * g_hud_anim.hp_display;
+        draw_slanted_bar(bar_x + 2.0f, hp_bar_y + 2.0f, fill_w, hp_bar_h - 4.0f, slant,
+                         0.54f, 0.05f, 0.05f, 0.98f,
+                         0.94f, 0.18f, 0.12f, 0.98f);
+        /* 血條上半高光 */
+        draw_slanted_bar(bar_x + 2.0f, hp_bar_y + 2.0f, fill_w, (hp_bar_h - 4.0f) * 0.38f, slant,
+                         1.0f, 0.45f, 0.30f, 0.36f,
+                         1.0f, 0.65f, 0.40f, 0.24f);
+    }
+
+    /* 生命條金色區段刻度 */
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(0.10f, 0.04f, 0.04f, 0.55f);
+    glLineWidth(1.5f);
+    glBegin(GL_LINES);
+    for (int seg = 1; seg < 4; ++seg) {
+        float sx = bar_x + bar_w * ((float)seg * 0.25f);
+        glVertex2f(sx + slant, hp_bar_y + 2.0f);
+        glVertex2f(sx, hp_bar_y + hp_bar_h - 2.0f);
+    }
+    glEnd();
+    draw_slanted_outline(bar_x, hp_bar_y, bar_w, hp_bar_h, slant, 1.8f,
+                         0.90f, 0.70f, 0.26f, 0.95f);
+
+    /* 5. 無雙／炎爆能量條（熔金炎浪漸層 + 流動火光 + 滿格脈衝） */
+    float ult_label_y = py + 144.0f;
+    float ult_bar_y = py + 178.0f;
+    float ult_bar_h = 18.0f;
+    bool ult_full = (g_hud_anim.ult_display >= 0.995f);
+    float full_pulse = ult_full ? (0.5f + 0.5f * sinf(g_hud_anim.time * 6.5f)) : 0.0f;
+
+    draw_hud_tex_scaled(HUD_TEX_ULT_LABEL, bar_x, ult_label_y, 0.84f,
+                        1.0f, 0.84f, 0.36f, 1.0f);
+
+    if (ult_full) {
+        draw_hud_tex_scaled(HUD_TEX_ULT_READY, bar_x + 150.0f, ult_label_y + 1.0f, 0.84f,
+                            1.0f, 0.55f + 0.45f * full_pulse, 0.16f + 0.30f * full_pulse, 1.0f);
+    }
+
+    /* 右下擊破數（擊破 XXX） */
+    float kills_num_w = measure_number_width(state->combat.kill_count, 0.23f, 0.72f);
+    float kills_lbl_w = (float)g_hud_tex[HUD_TEX_KILLS_LABEL].draw_w * 0.80f;
+    draw_hud_tex_scaled(HUD_TEX_KILLS_LABEL, hp_num_right - kills_num_w - kills_lbl_w - 4.0f,
+                        ult_label_y + 1.0f, 0.80f, 0.92f, 0.72f, 0.32f, 0.95f);
+    draw_hud_number(state->combat.kill_count, hp_num_right - kills_num_w,
+                    ult_label_y + 2.0f, 0.23f, 0.72f, 1.0f, 0.88f, 0.44f, 1.0f);
+
+    if (ult_full) {
+        /* 滿格炎爆外發光光暈 */
+        draw_slanted_bar(bar_x - 3.0f, ult_bar_y - 3.0f, bar_w + 6.0f, ult_bar_h + 6.0f, slant,
+                         1.0f, 0.48f, 0.08f, 0.18f + 0.26f * full_pulse,
+                         1.0f, 0.86f, 0.22f, 0.22f + 0.30f * full_pulse);
+    }
+
+    draw_slanted_bar(bar_x, ult_bar_y, bar_w, ult_bar_h, slant,
+                     0.08f, 0.05f, 0.02f, 0.95f,
+                     0.04f, 0.02f, 0.01f, 0.95f);
+
+    if (g_hud_anim.ult_display > 0.002f) {
+        float fill_w = (bar_w - 4.0f) * g_hud_anim.ult_display;
+        draw_slanted_bar(bar_x + 2.0f, ult_bar_y + 2.0f, fill_w, ult_bar_h - 4.0f, slant,
+                         0.76f, 0.22f, 0.04f, 0.98f,
+                         1.0f, 0.78f + 0.16f * full_pulse, 0.18f + 0.14f * full_pulse, 0.98f);
+
+        /* 動態流光掃過能量條 */
+        float sweep = fmodf(g_hud_anim.time * 0.65f, 1.35f) - 0.15f;
+        float sx = bar_x + 2.0f + fill_w * sweep;
+        float sw = fminf(68.0f, fill_w * 0.32f);
+        if (sx > bar_x + 2.0f && sx + sw < bar_x + 2.0f + fill_w) {
+            draw_slanted_bar(sx, ult_bar_y + 2.0f, sw, ult_bar_h - 4.0f, slant,
+                             1.0f, 0.95f, 0.62f, 0.0f,
+                             1.0f, 0.95f, 0.68f, 0.48f);
+        }
+    }
+
+    draw_slanted_outline(bar_x, ult_bar_y, bar_w, ult_bar_h, slant, 1.6f,
+                         ult_full ? 1.0f : 0.86f,
+                         ult_full ? (0.82f + 0.18f * full_pulse) : 0.66f,
+                         ult_full ? 0.30f : 0.22f,
+                         0.95f);
+}
+
+/* =========================================================================
+ * 公開介面實作
  * ========================================================================= */
 
 void ui_audio_init(void) {
     init_sfx_bank();
     init_audio_mixer();
     init_hud_textures();
+    reset_hud_anim_state();
 }
 
 void ui_audio_play_sfx(SoundEffectId sfx) {
@@ -964,15 +1396,142 @@ void ui_audio_play_sfx(SoundEffectId sfx) {
 }
 
 void ui_audio_update(const GameState *state, float dt) {
-    (void)state;
-    (void)dt;
+    if (!state) {
+        return;
+    }
+
+    /* HUD 動畫嚴格依據傳入 dt 計算，不受 combat.time_scale 慢動作影響 */
+    float step = clampf(dt, 0.0f, 0.1f);
+    float hp_ratio = compute_hp_ratio(state);
+    float ult_ratio = compute_ult_ratio(state);
+
+    if (!g_hud_anim.initialized) {
+        reset_hud_anim_state();
+        g_hud_anim.hp_display = hp_ratio;
+        g_hud_anim.hp_trail = hp_ratio;
+        g_hud_anim.ult_display = ult_ratio;
+        g_hud_anim.prev_combo = state->combat.combo_count;
+        g_hud_anim.displayed_combo = state->combat.combo_count;
+        g_hud_anim.combo_alpha = (state->combat.combo_count > 0) ? 1.0f : 0.0f;
+        g_hud_anim.prev_mode = state->mode;
+        g_hud_anim.initialized = true;
+    }
+
+    g_hud_anim.time += step;
+
+    /* 生命條與延遲扣血殘影平滑追蹤 */
+    float hp_lerp = 1.0f - expf(-step * 14.0f);
+    g_hud_anim.hp_display += (hp_ratio - g_hud_anim.hp_display) * hp_lerp;
+    if (g_hud_anim.hp_trail < g_hud_anim.hp_display) {
+        g_hud_anim.hp_trail = g_hud_anim.hp_display;
+    } else {
+        float trail_lerp = 1.0f - expf(-step * 3.2f);
+        g_hud_anim.hp_trail += (g_hud_anim.hp_display - g_hud_anim.hp_trail) * trail_lerp;
+    }
+
+    /* 無雙／炎爆能量條平滑追蹤 */
+    float ult_lerp = 1.0f - expf(-step * 10.0f);
+    g_hud_anim.ult_display += (ult_ratio - g_hud_anim.ult_display) * ult_lerp;
+
+    /* 模式切換閃光回饋 */
+    if (state->mode != g_hud_anim.prev_mode) {
+        g_hud_anim.prev_mode = state->mode;
+        g_hud_anim.mode_flash = 1.0f;
+    }
+    g_hud_anim.mode_flash = fmaxf(0.0f, g_hud_anim.mode_flash - step * 2.8f);
+
+    /* 連擊數增加時觸發彈性放大跳動動畫與金光爆閃 */
+    uint32_t combo = state->combat.combo_count;
+    if (combo > g_hud_anim.prev_combo) {
+        g_hud_anim.displayed_combo = combo;
+        g_hud_anim.combo_pop_time = 0.0f;
+        g_hud_anim.combo_flash = 1.0f;
+    } else if (combo > 0) {
+        g_hud_anim.displayed_combo = combo;
+    }
+    g_hud_anim.prev_combo = combo;
+
+    if (combo > 0) {
+        g_hud_anim.combo_alpha = clampf(g_hud_anim.combo_alpha + step * 9.0f, 0.0f, 1.0f);
+        if (state->combat.combo_reset_timer > g_hud_anim.combo_timer_peak) {
+            g_hud_anim.combo_timer_peak = state->combat.combo_reset_timer;
+        }
+    } else {
+        g_hud_anim.combo_alpha = clampf(g_hud_anim.combo_alpha - step * 2.4f, 0.0f, 1.0f);
+    }
+
+    g_hud_anim.combo_pop_time += step;
+    float bounce = expf(-g_hud_anim.combo_pop_time * 9.5f)
+                 * (0.58f * cosf(g_hud_anim.combo_pop_time * 18.0f) + 0.14f);
+    g_hud_anim.combo_scale = 1.0f + fmaxf(-0.06f, bounce);
+    g_hud_anim.combo_flash = fmaxf(0.0f, g_hud_anim.combo_flash - step * 4.5f);
+
+    /* 瀕危低血量脈動強度（血量低於 30% 時啟動） */
+    float target_low = (hp_ratio < 0.30f) ? ((0.30f - hp_ratio) / 0.30f) : 0.0f;
+    g_hud_anim.low_hp_pulse += (target_low - g_hud_anim.low_hp_pulse) * (1.0f - expf(-step * 6.0f));
 }
 
 void ui_audio_render_hud(const GameState *state) {
-    (void)state;
+    if (!state || wglGetCurrentContext() == NULL) {
+        return;
+    }
+
+    if (!g_hud_baked) {
+        init_hud_textures();
+    } else {
+        upload_hud_textures_if_ready();
+    }
+
+    /* 若外部 3D 渲染啟用了 GLSL Shader，暫時切換回固定管線繪製 2D HUD 後還原 */
+    GLint prev_program = 0;
+    if (g_gl_use_program != NULL) {
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prev_program);
+        if (prev_program != 0) {
+            g_gl_use_program(0);
+        }
+    }
+
+    glPushAttrib(
+        GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_CURRENT_BIT |
+        GL_TEXTURE_BIT | GL_LINE_BIT | GL_POLYGON_BIT
+    );
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_FOG);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(0.0, (double)HUD_VIRTUAL_W, (double)HUD_VIRTUAL_H, 0.0, -1.0, 1.0);
+
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    render_top_left_panel(state);
+
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+
+    glPopAttrib();
+
+    if (g_gl_use_program != NULL && prev_program != 0) {
+        g_gl_use_program((GLuint)prev_program);
+    }
 }
 
 void ui_audio_shutdown(void) {
     shutdown_hud_textures();
     shutdown_audio_mixer();
+    reset_hud_anim_state();
+    g_gl_use_program = NULL;
+    g_gl_procs_loaded = false;
 }
