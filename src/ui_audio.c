@@ -1,23 +1,1716 @@
+/*
+ * 赤霞關・破城之戰 — 繁體中文戰場 HUD 與程式化音效模組 (src/ui_audio.c)
+ *
+ * 負責範圍：
+ * 1. 程式化數學合成 5 種戰場 PCM 音效（無外部 .wav / .mp3 依賴）
+ * 2. WinMM waveOut 多聲道即時混音播放系統（不卡頓、支援同時發聲）
+ * 3. Windows GDI 預繪繁體中文與數字 OpenGL 貼圖（無外部 .ttf 依賴）
+ * 4. 黑、紅、金古代戰爭風格 HUD 與右側金色連擊跳動動畫
+ */
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#include <mmsystem.h>
+#include <GL/gl.h>
+
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include "ui_audio.h"
 
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+
+#ifndef GL_CURRENT_PROGRAM
+#define GL_CURRENT_PROGRAM 0x8B8D
+#endif
+
+typedef void (APIENTRY *PfnGlUseProgram)(GLuint program);
+
+/* =========================================================================
+ * 共用數學與音訊常數定義
+ * ========================================================================= */
+
+#define UI_AUDIO_PI 3.14159265358979323846f
+#define UI_AUDIO_TWO_PI 6.28318530717958647692f
+
+#define SFX_COUNT 5
+#define AUDIO_SAMPLE_RATE 44100
+
+/* 各音效長度（取樣點數，單聲道 16-bit PCM） */
+#define SFX_LEN_WAR_DRUM   37485  /* 0.85 秒：低沉戰鼓 */
+#define SFX_LEN_SLASH      14112  /* 0.32 秒：方天畫戟破風揮舞 */
+#define SFX_LEN_HIT        11466  /* 0.26 秒：重擊命中 */
+#define SFX_LEN_EXPLOSION  59535  /* 1.35 秒：炎爆大爆炸 */
+#define SFX_LEN_BODY_FALL  16758  /* 0.38 秒：士兵倒地 */
+
+typedef struct {
+    const int16_t *samples;
+    uint32_t length;
+    float default_gain;
+} SfxBuffer;
+
+/* 靜態預先配置 PCM 緩衝區，避免主迴圈 malloc/free 或磁碟 I/O */
+static int16_t g_pcm_war_drum[SFX_LEN_WAR_DRUM];
+static int16_t g_pcm_slash[SFX_LEN_SLASH];
+static int16_t g_pcm_hit[SFX_LEN_HIT];
+static int16_t g_pcm_explosion[SFX_LEN_EXPLOSION];
+static int16_t g_pcm_body_fall[SFX_LEN_BODY_FALL];
+
+static SfxBuffer g_sfx_bank[SFX_COUNT];
+static bool g_sfx_synthesized = false;
+
+/* =========================================================================
+ * 數學與 DSP 輔助函式
+ * ========================================================================= */
+
+static float clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static float soft_clip(float x) {
+    /* 柔和飽和限幅，讓戰鼓與炎爆更有衝擊力且不破音 */
+    float ax = fabsf(x);
+    return x / (1.0f + 0.55f * ax + 0.15f * ax * ax);
+}
+
+static int16_t float_to_pcm16(float sample) {
+    float s = clampf(sample, -1.0f, 1.0f);
+    return (int16_t)(s * 32767.0f);
+}
+
+/* 可重現的 Xorshift32 雜訊產生器，回傳 [-1.0, 1.0] */
+static float rng_next_signed(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return ((float)(x & 0x00FFFFFFu) / 8388607.5f) - 1.0f;
+}
+
+/* 一階低通濾波係數 */
+static float lp_alpha(float cutoff_hz) {
+    float rc = 1.0f / (UI_AUDIO_TWO_PI * cutoff_hz);
+    float dt = 1.0f / (float)AUDIO_SAMPLE_RATE;
+    return dt / (rc + dt);
+}
+
+/* =========================================================================
+ * 5 種戰場音效程式化數學合成
+ * ========================================================================= */
+
+static void synth_war_drum(int16_t *out, uint32_t count) {
+    uint32_t rng = 0x19283746u;
+    float phase_main = 0.0f;
+    float phase_sub = 0.0f;
+    float phase_rim = 0.0f;
+    float lp_noise = 0.0f;
+    const float inv_sr = 1.0f / (float)AUDIO_SAMPLE_RATE;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        float t = (float)i * inv_sr;
+        float progress = (float)i / (float)count;
+
+        /* 鼓皮受擊後音高由 142 Hz 快速下墜至 46 Hz */
+        float freq = 46.0f + 96.0f * expf(-t * 22.0f);
+        phase_main += UI_AUDIO_TWO_PI * freq * inv_sr;
+        phase_sub += UI_AUDIO_TWO_PI * (freq * 0.52f) * inv_sr;
+        phase_rim += UI_AUDIO_TWO_PI * (freq * 2.38f) * inv_sr;
+
+        /* 鼓槌敲擊鼓皮瞬間的皮革悶響 */
+        float raw_n = rng_next_signed(&rng);
+        lp_noise += lp_alpha(620.0f) * (raw_n - lp_noise);
+        float strike_env = expf(-t * 68.0f);
+
+        /* 鼓身低頻共鳴包絡 */
+        float attack = clampf(t / 0.0045f, 0.0f, 1.0f);
+        float body_env = attack * expf(-t * 4.4f);
+        float sub_env = attack * expf(-t * 3.1f);
+        float rim_env = attack * expf(-t * 19.0f);
+        float tail_fade = (progress > 0.88f) ? (1.0f - (progress - 0.88f) / 0.12f) : 1.0f;
+
+        float sig = 0.72f * sinf(phase_main) * body_env
+                  + 0.42f * sinf(phase_sub) * sub_env
+                  + 0.18f * sinf(phase_rim) * rim_env
+                  + 0.55f * lp_noise * strike_env;
+
+        out[i] = float_to_pcm16(soft_clip(sig * 1.45f) * tail_fade);
+    }
+}
+
+static void synth_slash(int16_t *out, uint32_t count) {
+    uint32_t rng = 0x5A1A5401u;
+    float lp1 = 0.0f;
+    float lp2 = 0.0f;
+    float hp_prev_in = 0.0f;
+    float hp_prev_out = 0.0f;
+    float phase_blade1 = 0.0f;
+    float phase_blade2 = 0.0f;
+    const float inv_sr = 1.0f / (float)AUDIO_SAMPLE_RATE;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        float t = (float)i * inv_sr;
+        float u = (float)i / (float)count;
+
+        /* 破風呼嘯：先急升後拖尾的風壓包絡 */
+        float env_attack = powf(clampf(u / 0.24f, 0.0f, 1.0f), 1.4f);
+        float env_decay = expf(-fmaxf(0.0f, u - 0.20f) * 4.6f);
+        float whoosh_env = env_attack * env_decay;
+
+        /* 動態掃頻帶通濾波：由高頻破空掃至低沉風聲 */
+        float cutoff = 520.0f + 2900.0f * expf(-u * 3.8f);
+        float n = rng_next_signed(&rng);
+        float a = lp_alpha(cutoff);
+        lp1 += a * (n - lp1);
+        lp2 += a * (lp1 - lp2);
+
+        /* 簡易高通去除過低直流隆隆聲 */
+        float hp = 0.94f * (hp_prev_out + lp2 - hp_prev_in);
+        hp_prev_in = lp2;
+        hp_prev_out = hp;
+
+        /* 方天畫戟鋒刃震鳴泛音 */
+        float blade_freq = 1280.0f - 540.0f * u;
+        phase_blade1 += UI_AUDIO_TWO_PI * blade_freq * inv_sr;
+        phase_blade2 += UI_AUDIO_TWO_PI * (blade_freq * 2.17f) * inv_sr;
+        float metallic_env = expf(-t * 16.0f) * clampf(t / 0.015f, 0.0f, 1.0f);
+        float metallic = (0.65f * sinf(phase_blade1) + 0.35f * sinf(phase_blade2)) * metallic_env;
+
+        float tail_fade = (u > 0.85f) ? (1.0f - (u - 0.85f) / 0.15f) : 1.0f;
+        float sig = (hp * 2.35f * whoosh_env) + (metallic * 0.22f);
+        out[i] = float_to_pcm16(soft_clip(sig * 1.25f) * tail_fade);
+    }
+}
+
+static void synth_hit(int16_t *out, uint32_t count) {
+    uint32_t rng = 0x77119933u;
+    float phase_thump = 0.0f;
+    float phase_clang1 = 0.0f;
+    float phase_clang2 = 0.0f;
+    float lp_crunch = 0.0f;
+    const float inv_sr = 1.0f / (float)AUDIO_SAMPLE_RATE;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        float t = (float)i * inv_sr;
+        float u = (float)i / (float)count;
+
+        /* 重擊低頻拳骨／鎧甲鈍響 */
+        float thump_freq = 54.0f + 190.0f * expf(-t * 42.0f);
+        phase_thump += UI_AUDIO_TWO_PI * thump_freq * inv_sr;
+        float thump_env = expf(-t * 15.5f);
+
+        /* 瞬間撕裂與鎧甲碎裂噪訊 */
+        float n = rng_next_signed(&rng);
+        lp_crunch += lp_alpha(2400.0f * expf(-t * 10.0f) + 320.0f) * (n - lp_crunch);
+        float crunch_env = expf(-t * 36.0f);
+
+        /* 兵刃交擊金屬清脆泛音 */
+        phase_clang1 += UI_AUDIO_TWO_PI * 920.0f * inv_sr;
+        phase_clang2 += UI_AUDIO_TWO_PI * 2140.0f * inv_sr;
+        float clang_env = expf(-t * 24.0f);
+        float clang = (0.6f * sinf(phase_clang1) + 0.4f * sinf(phase_clang2)) * clang_env;
+
+        float tail_fade = (u > 0.86f) ? (1.0f - (u - 0.86f) / 0.14f) : 1.0f;
+        float sig = 0.82f * sinf(phase_thump) * thump_env
+                  + 0.95f * lp_crunch * crunch_env
+                  + 0.28f * clang;
+        out[i] = float_to_pcm16(soft_clip(sig * 1.6f) * tail_fade);
+    }
+}
+
+static void synth_explosion(int16_t *out, uint32_t count) {
+    uint32_t rng = 0xE1910510u;
+    float phase_sub = 0.0f;
+    float lp_rumble1 = 0.0f;
+    float lp_rumble2 = 0.0f;
+    float lp_fire = 0.0f;
+    const float inv_sr = 1.0f / (float)AUDIO_SAMPLE_RATE;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        float t = (float)i * inv_sr;
+        float u = (float)i / (float)count;
+
+        /* 炎爆起爆瞬間衝擊波與地鳴低頻 */
+        float sub_freq = 25.0f + 85.0f * expf(-t * 11.0f);
+        phase_sub += UI_AUDIO_TWO_PI * sub_freq * inv_sr;
+        float sub_env = clampf(t / 0.006f, 0.0f, 1.0f) * expf(-t * 2.8f);
+
+        /* 雙階低通滾雷轟鳴 */
+        float n1 = rng_next_signed(&rng);
+        float cutoff_rumble = 140.0f + 980.0f * expf(-t * 4.5f);
+        float a_rumble = lp_alpha(cutoff_rumble);
+        lp_rumble1 += a_rumble * (n1 - lp_rumble1);
+        lp_rumble2 += a_rumble * (lp_rumble1 - lp_rumble2);
+        float rumble_env = clampf(t / 0.010f, 0.0f, 1.0f) * expf(-t * 2.15f);
+
+        /* 烈焰爆裂與火星劈啪聲 */
+        float n2 = rng_next_signed(&rng);
+        lp_fire += lp_alpha(1800.0f * expf(-t * 1.8f) + 260.0f) * (n2 - lp_fire);
+        float crackle = (fabsf(n2) > 0.965f) ? (n2 * 0.75f) : 0.0f;
+        float fire_env = expf(-t * 3.4f) * (0.75f + 0.25f * sinf(UI_AUDIO_TWO_PI * 7.5f * t));
+
+        /* 初期氣浪銳利爆點 */
+        float crack_env = expf(-t * 52.0f);
+        float tail_fade = (u > 0.85f) ? (1.0f - (u - 0.85f) / 0.15f) : 1.0f;
+
+        float sig = 0.88f * sinf(phase_sub) * sub_env
+                  + 1.55f * lp_rumble2 * rumble_env
+                  + 0.42f * (lp_fire + crackle) * fire_env
+                  + 0.65f * n1 * crack_env;
+
+        out[i] = float_to_pcm16(soft_clip(sig * 1.45f) * tail_fade);
+    }
+}
+
+static void synth_body_fall(int16_t *out, uint32_t count) {
+    uint32_t rng = 0xB0D7FA11u;
+    float phase_thud1 = 0.0f;
+    float phase_thud2 = 0.0f;
+    float phase_armor = 0.0f;
+    float lp_dirt = 0.0f;
+    const float inv_sr = 1.0f / (float)AUDIO_SAMPLE_RATE;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        float t = (float)i * inv_sr;
+        float u = (float)i / (float)count;
+
+        /* 第一次軀幹重摔落地悶響 */
+        float freq1 = 38.0f + 78.0f * expf(-t * 34.0f);
+        phase_thud1 += UI_AUDIO_TWO_PI * freq1 * inv_sr;
+        float env1 = clampf(t / 0.004f, 0.0f, 1.0f) * expf(-t * 18.0f);
+
+        /* 約 0.11 秒後的二次彈地與甲冑摩擦 */
+        float t2 = t - 0.11f;
+        float thud2 = 0.0f;
+        float armor = 0.0f;
+        if (t2 > 0.0f) {
+            float freq2 = 42.0f + 56.0f * expf(-t2 * 38.0f);
+            phase_thud2 += UI_AUDIO_TWO_PI * freq2 * inv_sr;
+            thud2 = sinf(phase_thud2) * clampf(t2 / 0.005f, 0.0f, 1.0f) * expf(-t2 * 22.0f);
+
+            phase_armor += UI_AUDIO_TWO_PI * 760.0f * inv_sr;
+            armor = sinf(phase_armor) * sinf(phase_armor * 1.93f) * expf(-t2 * 28.0f);
+        }
+
+        /* 地面塵土碎石摩擦聲 */
+        float n = rng_next_signed(&rng);
+        lp_dirt += lp_alpha(950.0f) * (n - lp_dirt);
+        float dirt_env = expf(-t * 14.0f) * 0.5f + ((t2 > 0.0f) ? expf(-t2 * 20.0f) * 0.35f : 0.0f);
+
+        float tail_fade = (u > 0.85f) ? (1.0f - (u - 0.85f) / 0.15f) : 1.0f;
+        float sig = 0.78f * sinf(phase_thud1) * env1
+                  + 0.44f * thud2
+                  + 0.52f * lp_dirt * dirt_env
+                  + 0.18f * armor;
+
+        out[i] = float_to_pcm16(soft_clip(sig * 1.45f) * tail_fade);
+    }
+}
+
+static void init_sfx_bank(void) {
+    if (g_sfx_synthesized) {
+        return;
+    }
+
+    synth_war_drum(g_pcm_war_drum, SFX_LEN_WAR_DRUM);
+    synth_slash(g_pcm_slash, SFX_LEN_SLASH);
+    synth_hit(g_pcm_hit, SFX_LEN_HIT);
+    synth_explosion(g_pcm_explosion, SFX_LEN_EXPLOSION);
+    synth_body_fall(g_pcm_body_fall, SFX_LEN_BODY_FALL);
+
+    g_sfx_bank[SFX_WAR_DRUM].samples = g_pcm_war_drum;
+    g_sfx_bank[SFX_WAR_DRUM].length = SFX_LEN_WAR_DRUM;
+    g_sfx_bank[SFX_WAR_DRUM].default_gain = 0.90f;
+
+    g_sfx_bank[SFX_SLASH].samples = g_pcm_slash;
+    g_sfx_bank[SFX_SLASH].length = SFX_LEN_SLASH;
+    g_sfx_bank[SFX_SLASH].default_gain = 0.75f;
+
+    g_sfx_bank[SFX_HIT].samples = g_pcm_hit;
+    g_sfx_bank[SFX_HIT].length = SFX_LEN_HIT;
+    g_sfx_bank[SFX_HIT].default_gain = 0.85f;
+
+    g_sfx_bank[SFX_EXPLOSION].samples = g_pcm_explosion;
+    g_sfx_bank[SFX_EXPLOSION].length = SFX_LEN_EXPLOSION;
+    g_sfx_bank[SFX_EXPLOSION].default_gain = 0.95f;
+
+    g_sfx_bank[SFX_BODY_FALL].samples = g_pcm_body_fall;
+    g_sfx_bank[SFX_BODY_FALL].length = SFX_LEN_BODY_FALL;
+    g_sfx_bank[SFX_BODY_FALL].default_gain = 0.72f;
+
+    g_sfx_synthesized = true;
+}
+
+/* =========================================================================
+ * WinMM waveOut 多聲道即時混音播放系統（支援 16 聲道同時發聲、不卡頓）
+ * ========================================================================= */
+
+#define AUDIO_CHANNELS      2
+#define AUDIO_BLOCK_FRAMES  512
+#define AUDIO_NUM_BUFFERS   4
+#define AUDIO_MAX_VOICES    16
+
+typedef struct {
+    bool active;
+    SoundEffectId sfx;
+    float pos;
+    float pitch;
+    float gain_l;
+    float gain_r;
+    uint32_t age;
+} AudioVoice;
+
+typedef struct {
+    bool lock_ready;
+    bool device_open;
+    volatile LONG running;
+    HWAVEOUT wave_out;
+    HANDLE wake_event;
+    HANDLE thread;
+    CRITICAL_SECTION lock;
+    WAVEHDR headers[AUDIO_NUM_BUFFERS];
+    int16_t buffers[AUDIO_NUM_BUFFERS][AUDIO_BLOCK_FRAMES * AUDIO_CHANNELS];
+    AudioVoice voices[AUDIO_MAX_VOICES];
+    uint32_t voice_seq;
+    uint32_t rng;
+} AudioMixer;
+
+static AudioMixer g_mixer;
+
+static void mix_audio_block(AudioMixer *m, int16_t *out_stereo, uint32_t frames) {
+    float accum_l[AUDIO_BLOCK_FRAMES];
+    float accum_r[AUDIO_BLOCK_FRAMES];
+
+    memset(accum_l, 0, sizeof(accum_l));
+    memset(accum_r, 0, sizeof(accum_r));
+
+    EnterCriticalSection(&m->lock);
+    for (int v = 0; v < AUDIO_MAX_VOICES; ++v) {
+        AudioVoice *voice = &m->voices[v];
+        if (!voice->active) {
+            continue;
+        }
+
+        const SfxBuffer *buf = &g_sfx_bank[voice->sfx];
+        if (!buf->samples || buf->length < 2) {
+            voice->active = false;
+            continue;
+        }
+
+        const float max_pos = (float)(buf->length - 1);
+        float pos = voice->pos;
+        const float step = voice->pitch;
+        const float gl = voice->gain_l;
+        const float gr = voice->gain_r;
+
+        for (uint32_t i = 0; i < frames; ++i) {
+            if (pos >= max_pos) {
+                voice->active = false;
+                break;
+            }
+            uint32_t idx = (uint32_t)pos;
+            float frac = pos - (float)idx;
+            float s0 = (float)buf->samples[idx] * (1.0f / 32768.0f);
+            float s1 = (float)buf->samples[idx + 1] * (1.0f / 32768.0f);
+            float sample = s0 + (s1 - s0) * frac;
+
+            accum_l[i] += sample * gl;
+            accum_r[i] += sample * gr;
+            pos += step;
+        }
+
+        if (voice->active) {
+            voice->pos = pos;
+        }
+    }
+    LeaveCriticalSection(&m->lock);
+
+    for (uint32_t i = 0; i < frames; ++i) {
+        out_stereo[i * 2]     = float_to_pcm16(soft_clip(accum_l[i] * 0.85f));
+        out_stereo[i * 2 + 1] = float_to_pcm16(soft_clip(accum_r[i] * 0.85f));
+    }
+}
+
+static DWORD WINAPI audio_mixer_thread(LPVOID param) {
+    AudioMixer *m = (AudioMixer *)param;
+
+    while (InterlockedCompareExchange(&m->running, 1, 1) != 0) {
+        WaitForSingleObject(m->wake_event, 20);
+        if (InterlockedCompareExchange(&m->running, 1, 1) == 0) {
+            break;
+        }
+
+        for (int i = 0; i < AUDIO_NUM_BUFFERS; ++i) {
+            if ((m->headers[i].dwFlags & WHDR_DONE) != 0) {
+                mix_audio_block(m, m->buffers[i], AUDIO_BLOCK_FRAMES);
+                m->headers[i].dwFlags &= ~(DWORD)WHDR_DONE;
+                waveOutWrite(m->wave_out, &m->headers[i], sizeof(WAVEHDR));
+            }
+        }
+    }
+
+    return 0;
+}
+
+static void init_audio_mixer(void) {
+    if (g_mixer.device_open) {
+        return;
+    }
+
+    memset(&g_mixer, 0, sizeof(g_mixer));
+    g_mixer.rng = 0xC0FFEE42u;
+    InitializeCriticalSection(&g_mixer.lock);
+    g_mixer.lock_ready = true;
+
+    g_mixer.wake_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_mixer.wake_event) {
+        return;
+    }
+
+    WAVEFORMATEX wfx;
+    memset(&wfx, 0, sizeof(wfx));
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = AUDIO_CHANNELS;
+    wfx.nSamplesPerSec = AUDIO_SAMPLE_RATE;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = (WORD)(wfx.nChannels * (wfx.wBitsPerSample / 8));
+    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+
+    MMRESULT res = waveOutOpen(
+        &g_mixer.wave_out,
+        WAVE_MAPPER,
+        &wfx,
+        (DWORD_PTR)g_mixer.wake_event,
+        0,
+        CALLBACK_EVENT
+    );
+    if (res != MMSYSERR_NOERROR) {
+        CloseHandle(g_mixer.wake_event);
+        g_mixer.wake_event = NULL;
+        return;
+    }
+
+    g_mixer.device_open = true;
+    InterlockedExchange(&g_mixer.running, 1);
+
+    for (int i = 0; i < AUDIO_NUM_BUFFERS; ++i) {
+        WAVEHDR *hdr = &g_mixer.headers[i];
+        memset(hdr, 0, sizeof(*hdr));
+        hdr->lpData = (LPSTR)g_mixer.buffers[i];
+        hdr->dwBufferLength = (DWORD)sizeof(g_mixer.buffers[i]);
+        if (waveOutPrepareHeader(g_mixer.wave_out, hdr, sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+            waveOutWrite(g_mixer.wave_out, hdr, sizeof(WAVEHDR));
+        }
+    }
+
+    g_mixer.thread = CreateThread(NULL, 0, audio_mixer_thread, &g_mixer, 0, NULL);
+    if (!g_mixer.thread) {
+        InterlockedExchange(&g_mixer.running, 0);
+        waveOutReset(g_mixer.wave_out);
+        for (int i = 0; i < AUDIO_NUM_BUFFERS; ++i) {
+            if ((g_mixer.headers[i].dwFlags & WHDR_PREPARED) != 0) {
+                waveOutUnprepareHeader(g_mixer.wave_out, &g_mixer.headers[i], sizeof(WAVEHDR));
+            }
+        }
+        waveOutClose(g_mixer.wave_out);
+        g_mixer.wave_out = NULL;
+        g_mixer.device_open = false;
+        CloseHandle(g_mixer.wake_event);
+        g_mixer.wake_event = NULL;
+    }
+}
+
+static void shutdown_audio_mixer(void) {
+    if (g_mixer.device_open) {
+        InterlockedExchange(&g_mixer.running, 0);
+        if (g_mixer.wake_event) {
+            SetEvent(g_mixer.wake_event);
+        }
+        if (g_mixer.thread) {
+            WaitForSingleObject(g_mixer.thread, 1000);
+            CloseHandle(g_mixer.thread);
+            g_mixer.thread = NULL;
+        }
+
+        waveOutReset(g_mixer.wave_out);
+        for (int i = 0; i < AUDIO_NUM_BUFFERS; ++i) {
+            if ((g_mixer.headers[i].dwFlags & WHDR_PREPARED) != 0) {
+                waveOutUnprepareHeader(g_mixer.wave_out, &g_mixer.headers[i], sizeof(WAVEHDR));
+            }
+        }
+        waveOutClose(g_mixer.wave_out);
+        g_mixer.wave_out = NULL;
+        g_mixer.device_open = false;
+    }
+
+    if (g_mixer.wake_event) {
+        CloseHandle(g_mixer.wake_event);
+        g_mixer.wake_event = NULL;
+    }
+    if (g_mixer.lock_ready) {
+        DeleteCriticalSection(&g_mixer.lock);
+        g_mixer.lock_ready = false;
+    }
+}
+
+/* =========================================================================
+ * Windows GDI 繁體中文字型與數字 OpenGL 貼圖預繪系統（無外部 .ttf 依賴）
+ * ========================================================================= */
+
+typedef enum {
+    HUD_TEX_TITLE = 0,       /* 赤霞關・破城之戰 */
+    HUD_TEX_LUBU_HP,         /* 呂布・生命 */
+    HUD_TEX_ULT_LABEL,       /* 無雙／炎爆 */
+    HUD_TEX_ULT_READY,       /* 炎爆就緒 */
+    HUD_TEX_MODE_MANUAL,     /* 手動遊玩 */
+    HUD_TEX_MODE_AUTO,       /* 自動展示 */
+    HUD_TEX_COMBO_LABEL,     /* 連擊 */
+    HUD_TEX_KILLS_LABEL,     /* 擊破 */
+    HUD_TEX_SLASH_SEP,       /* / */
+    HUD_TEX_DIGIT_0,
+    HUD_TEX_DIGIT_1,
+    HUD_TEX_DIGIT_2,
+    HUD_TEX_DIGIT_3,
+    HUD_TEX_DIGIT_4,
+    HUD_TEX_DIGIT_5,
+    HUD_TEX_DIGIT_6,
+    HUD_TEX_DIGIT_7,
+    HUD_TEX_DIGIT_8,
+    HUD_TEX_DIGIT_9,
+    HUD_TEX_COUNT
+} HudTexId;
+
+typedef struct {
+    GLuint gl_id;
+    int tex_w;
+    int tex_h;
+    int draw_w;
+    int draw_h;
+    float u_max;
+    float v_max;
+    uint8_t *rgba;
+    bool uploaded;
+} HudTexture;
+
+static HudTexture g_hud_tex[HUD_TEX_COUNT];
+static bool g_hud_baked = false;
+static PfnGlUseProgram g_gl_use_program = NULL;
+static bool g_gl_procs_loaded = false;
+
+static int next_pow2(int v) {
+    int p = 1;
+    while (p < v && p < 2048) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static bool wstr_ieq(const wchar_t *a, const wchar_t *b) {
+    while (*a && *b) {
+        wchar_t ca = *a++;
+        wchar_t cb = *b++;
+        if (ca >= L'A' && ca <= L'Z') ca = (wchar_t)(ca - L'A' + L'a');
+        if (cb >= L'A' && cb <= L'Z') cb = (wchar_t)(cb - L'A' + L'a');
+        if (ca != cb) return false;
+    }
+    return (*a == 0 && *b == 0);
+}
+
+static HFONT create_best_cjk_font(HDC hdc, int font_px, int weight, bool prefer_calligraphy) {
+    static const wchar_t *k_calligraphy_faces[] = {
+        L"DFKai-SB",
+        L"KaiTi",
+        L"Microsoft JhengHei",
+        L"PMingLiU",
+        L"SimSun"
+    };
+    static const wchar_t *k_ui_faces[] = {
+        L"Microsoft JhengHei",
+        L"DFKai-SB",
+        L"PMingLiU",
+        L"KaiTi",
+        L"SimSun"
+    };
+
+    const wchar_t *const *candidates = prefer_calligraphy ? k_calligraphy_faces : k_ui_faces;
+    const size_t count = prefer_calligraphy
+        ? (sizeof(k_calligraphy_faces) / sizeof(k_calligraphy_faces[0]))
+        : (sizeof(k_ui_faces) / sizeof(k_ui_faces[0]));
+
+    for (size_t i = 0; i < count; ++i) {
+        HFONT f = CreateFontW(
+            -font_px, 0, 0, 0,
+            weight,
+            FALSE, FALSE, FALSE,
+            CHINESEBIG5_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_ROMAN,
+            candidates[i]
+        );
+        if (!f) {
+            continue;
+        }
+        HGDIOBJ old = SelectObject(hdc, f);
+        wchar_t actual[64];
+        memset(actual, 0, sizeof(actual));
+        GetTextFaceW(hdc, 63, actual);
+        SelectObject(hdc, old);
+
+        if (wstr_ieq(actual, candidates[i])) {
+            return f;
+        }
+        DeleteObject(f);
+    }
+
+    /* 後備字型：交由系統自動挑選繁中字體 */
+    return CreateFontW(
+        -font_px, 0, 0, 0,
+        weight,
+        FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE,
+        L""
+    );
+}
+
+static void bake_gdi_text_texture(
+    HudTexture *dst,
+    HDC hdc,
+    const wchar_t *text,
+    int font_px,
+    int weight,
+    int outline_px,
+    bool prefer_calligraphy
+) {
+    memset(dst, 0, sizeof(*dst));
+
+    HFONT font = create_best_cjk_font(hdc, font_px, weight, prefer_calligraphy);
+    if (!font) {
+        return;
+    }
+
+    HGDIOBJ old_font = SelectObject(hdc, font);
+
+    RECT measure = { 0, 0, 0, 0 };
+    DrawTextW(hdc, text, -1, &measure, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+
+    int pad = outline_px + 6;
+    int text_w = (int)(measure.right - measure.left);
+    int text_h = (int)(measure.bottom - measure.top);
+    if (text_w < 8) text_w = 8;
+    if (text_h < 8) text_h = 8;
+
+    int draw_w = text_w + pad * 2;
+    int draw_h = text_h + pad * 2;
+    int tex_w = next_pow2(draw_w);
+    int tex_h = next_pow2(draw_h);
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = tex_w;
+    bmi.bmiHeader.biHeight = -tex_h; /* Top-down DIB，與 HUD 螢幕座標一致 */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *dib_bits = NULL;
+    HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &dib_bits, NULL, 0);
+    if (!bmp || !dib_bits) {
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+        return;
+    }
+
+    HGDIOBJ old_bmp = SelectObject(hdc, bmp);
+    memset(dib_bits, 0, (size_t)tex_w * (size_t)tex_h * 4u);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+
+    RECT draw_rc;
+    draw_rc.left = pad;
+    draw_rc.top = pad;
+    draw_rc.right = pad + text_w + 4;
+    draw_rc.bottom = pad + text_h + 4;
+    DrawTextW(hdc, text, -1, &draw_rc, DT_SINGLELINE | DT_LEFT | DT_TOP | DT_NOPREFIX);
+    GdiFlush();
+
+    uint8_t *rgba = (uint8_t *)calloc((size_t)tex_w * (size_t)tex_h * 4u, 1u);
+    if (rgba) {
+        const uint8_t *src = (const uint8_t *)dib_bits;
+
+        for (int y = 0; y < draw_h; ++y) {
+            /* 細微金屬縱向高光漸層（上亮下沉），套用 glColor4f 金色時更有立體感 */
+            float v_grad = (draw_h > 1) ? ((float)y / (float)(draw_h - 1)) : 0.0f;
+            float sheen = 1.0f - 0.16f * v_grad;
+
+            for (int x = 0; x < draw_w; ++x) {
+                size_t idx = ((size_t)y * (size_t)tex_w + (size_t)x) * 4u;
+                float fg = (float)src[idx + 1] * (1.0f / 255.0f);
+
+                /* 計算墨黑外描邊與右下微陰影，確保在夕陽火海背景依然清晰 */
+                float outline = 0.0f;
+                for (int dy = -outline_px; dy <= outline_px; ++dy) {
+                    int sy = y + dy;
+                    if (sy < 0 || sy >= draw_h) continue;
+                    for (int dx = -outline_px; dx <= outline_px; ++dx) {
+                        if (dx * dx + dy * dy > outline_px * outline_px + 1) continue;
+                        int sx = x + dx;
+                        if (sx < 0 || sx >= draw_w) continue;
+                        size_t sidx = ((size_t)sy * (size_t)tex_w + (size_t)sx) * 4u;
+                        float cov = (float)src[sidx + 1] * (1.0f / 255.0f);
+                        if (cov > outline) {
+                            outline = cov;
+                        }
+                    }
+                }
+
+                /* 右下柔化投影 */
+                float shadow = 0.0f;
+                int sh_x = x - 2;
+                int sh_y = y - 2;
+                if (sh_x >= 0 && sh_x < draw_w && sh_y >= 0 && sh_y < draw_h) {
+                    size_t sh_idx = ((size_t)sh_y * (size_t)tex_w + (size_t)sh_x) * 4u;
+                    shadow = (float)src[sh_idx + 1] * (0.72f / 255.0f);
+                }
+
+                float bg_a = fmaxf(outline * 0.92f, shadow);
+                float out_a = fg + bg_a * (1.0f - fg);
+
+                if (out_a > 0.001f) {
+                    /* 前景保持明亮白色（方便 glColor4f 染色），描邊為深墨色 */
+                    float r = (fg * 255.0f * sheen + (1.0f - fg) * bg_a * 16.0f) / out_a;
+                    float g = (fg * 250.0f * sheen + (1.0f - fg) * bg_a * 10.0f) / out_a;
+                    float b = (fg * 238.0f * sheen + (1.0f - fg) * bg_a * 8.0f) / out_a;
+                    rgba[idx + 0] = (uint8_t)clampf(r, 0.0f, 255.0f);
+                    rgba[idx + 1] = (uint8_t)clampf(g, 0.0f, 255.0f);
+                    rgba[idx + 2] = (uint8_t)clampf(b, 0.0f, 255.0f);
+                    rgba[idx + 3] = (uint8_t)clampf(out_a * 255.0f, 0.0f, 255.0f);
+                }
+            }
+        }
+
+        dst->tex_w = tex_w;
+        dst->tex_h = tex_h;
+        dst->draw_w = draw_w;
+        dst->draw_h = draw_h;
+        dst->u_max = (float)draw_w / (float)tex_w;
+        dst->v_max = (float)draw_h / (float)tex_h;
+        dst->rgba = rgba;
+        dst->uploaded = false;
+    }
+
+    SelectObject(hdc, old_bmp);
+    DeleteObject(bmp);
+    SelectObject(hdc, old_font);
+    DeleteObject(font);
+}
+
+static void load_gl_optional_procs(void) {
+    if (g_gl_procs_loaded) {
+        return;
+    }
+    union {
+        PROC proc;
+        PfnGlUseProgram fn;
+    } converter;
+    converter.proc = wglGetProcAddress("glUseProgram");
+    g_gl_use_program = converter.fn;
+    g_gl_procs_loaded = true;
+}
+
+static void upload_hud_textures_if_ready(void) {
+    if (!g_hud_baked || wglGetCurrentContext() == NULL) {
+        return;
+    }
+
+    load_gl_optional_procs();
+
+    for (int i = 0; i < HUD_TEX_COUNT; ++i) {
+        HudTexture *t = &g_hud_tex[i];
+        if (t->uploaded || !t->rgba || t->tex_w <= 0 || t->tex_h <= 0) {
+            continue;
+        }
+
+        glGenTextures(1, &t->gl_id);
+        glBindTexture(GL_TEXTURE_2D, t->gl_id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA,
+            t->tex_w,
+            t->tex_h,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            t->rgba
+        );
+        t->uploaded = true;
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+static void init_hud_textures(void) {
+    if (g_hud_baked) {
+        upload_hud_textures_if_ready();
+        return;
+    }
+
+    HDC hdc = CreateCompatibleDC(NULL);
+    if (!hdc) {
+        return;
+    }
+
+    /* 使用標準 UTF-16 編碼常數，避免任何原始碼編碼頁造成繁體中文亂碼 */
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_TITLE],       hdc, L"\x8D64\x971E\x95DC\x30FB\x7834\x57CE\x4E4B\x6230", 44, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_LUBU_HP],     hdc, L"\x5442\x5E03\x30FB\x751F\x547D", 23, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_ULT_LABEL],   hdc, L"\x7121\x96D9\xFF0F\x708E\x7206", 23, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_ULT_READY],   hdc, L"\x708E\x7206\x5C31\x7DD2", 21, FW_HEAVY, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MODE_MANUAL], hdc, L"\x624B\x52D5\x904A\x73A9", 21, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MODE_AUTO],   hdc, L"\x81EA\x52D5\x5C55\x793A", 21, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_COMBO_LABEL], hdc, L"\x9023\x64CA", 38, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_KILLS_LABEL], hdc, L"\x64CA\x7834", 21, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_SLASH_SEP],   hdc, L"/", 24, FW_BOLD, 2, false);
+
+    for (int d = 0; d < 10; ++d) {
+        wchar_t digit_str[2];
+        digit_str[0] = (wchar_t)(L'0' + d);
+        digit_str[1] = L'\0';
+        bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIGIT_0 + d], hdc, digit_str, 96, FW_HEAVY, 3, true);
+    }
+
+    DeleteDC(hdc);
+    g_hud_baked = true;
+
+    upload_hud_textures_if_ready();
+}
+
+static void shutdown_hud_textures(void) {
+    bool has_gl = (wglGetCurrentContext() != NULL);
+
+    for (int i = 0; i < HUD_TEX_COUNT; ++i) {
+        HudTexture *t = &g_hud_tex[i];
+        if (has_gl && t->uploaded && t->gl_id != 0) {
+            glDeleteTextures(1, &t->gl_id);
+        }
+        if (t->rgba) {
+            free(t->rgba);
+        }
+        memset(t, 0, sizeof(*t));
+    }
+    g_hud_baked = false;
+}
+
+/* =========================================================================
+ * HUD 動畫狀態與黑紅金古代戰場介面渲染（1920x1080 虛擬座標系）
+ * ========================================================================= */
+
+#define HUD_VIRTUAL_W 1920.0f
+#define HUD_VIRTUAL_H 1080.0f
+
+typedef struct {
+    bool initialized;
+    float time;
+    float hp_display;
+    float hp_trail;
+    float ult_display;
+    bool ult_uses_100_scale;
+    uint32_t prev_combo;
+    uint32_t displayed_combo;
+    float combo_pop_time;
+    float combo_scale;
+    float combo_flash;
+    float combo_alpha;
+    float combo_timer_peak;
+    GameMode prev_mode;
+    float mode_flash;
+    float low_hp_pulse;
+} HudAnimState;
+
+static HudAnimState g_hud_anim;
+
+static float compute_hp_ratio(const GameState *state) {
+    float max_hp = (state->player.max_hp > 0.0f) ? state->player.max_hp : 100.0f;
+    return clampf(state->player.hp / max_hp, 0.0f, 1.0f);
+}
+
+static float compute_ult_ratio(const GameState *state) {
+    float raw = state->player.ult_charge;
+    if (raw > 1.05f) {
+        g_hud_anim.ult_uses_100_scale = true;
+    }
+    float ratio = g_hud_anim.ult_uses_100_scale ? (raw * 0.01f) : raw;
+    return clampf(ratio, 0.0f, 1.0f);
+}
+
+static void reset_hud_anim_state(void) {
+    memset(&g_hud_anim, 0, sizeof(g_hud_anim));
+    g_hud_anim.hp_display = 1.0f;
+    g_hud_anim.hp_trail = 1.0f;
+    g_hud_anim.combo_pop_time = 10.0f;
+    g_hud_anim.combo_scale = 1.0f;
+    g_hud_anim.combo_timer_peak = 3.0f;
+}
+
+static void draw_slanted_bar(
+    float x, float y, float w, float h, float slant,
+    float r0, float g0, float b0, float a0,
+    float r1, float g1, float b1, float a1
+) {
+    if (w <= 0.5f) {
+        return;
+    }
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    glColor4f(r0, g0, b0, a0);
+    glVertex2f(x + slant, y);
+    glColor4f(r1, g1, b1, a1);
+    glVertex2f(x + w + slant, y);
+    glVertex2f(x + w, y + h);
+    glColor4f(r0, g0, b0, a0);
+    glVertex2f(x, y + h);
+    glEnd();
+}
+
+static void draw_slanted_outline(
+    float x, float y, float w, float h, float slant,
+    float line_w, float r, float g, float b, float a
+) {
+    glDisable(GL_TEXTURE_2D);
+    glLineWidth(line_w);
+    glColor4f(r, g, b, a);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(x + slant, y);
+    glVertex2f(x + w + slant, y);
+    glVertex2f(x + w, y + h);
+    glVertex2f(x, y + h);
+    glEnd();
+    glLineWidth(1.0f);
+}
+
+static void draw_chamfer_panel(
+    float x, float y, float w, float h, float cut,
+    float r, float g, float b, float a
+) {
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(r, g, b, a);
+    glBegin(GL_POLYGON);
+    glVertex2f(x, y);
+    glVertex2f(x + w, y);
+    glVertex2f(x + w - cut, y + h);
+    glVertex2f(x, y + h);
+    glEnd();
+}
+
+static void draw_gold_corner_frame(float x, float y, float w, float h, float cut, float alpha) {
+    /* 外層暗紅描邊與內層燙金飾框 */
+    glDisable(GL_TEXTURE_2D);
+    glLineWidth(2.0f);
+    glColor4f(0.55f, 0.10f, 0.08f, 0.85f * alpha);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(x - 2.0f, y - 2.0f);
+    glVertex2f(x + w + 2.0f, y - 2.0f);
+    glVertex2f(x + w - cut + 2.0f, y + h + 2.0f);
+    glVertex2f(x - 2.0f, y + h + 2.0f);
+    glEnd();
+
+    glLineWidth(2.0f);
+    glColor4f(0.88f, 0.68f, 0.24f, 0.95f * alpha);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(x, y);
+    glVertex2f(x + w, y);
+    glVertex2f(x + w - cut, y + h);
+    glVertex2f(x, y + h);
+    glEnd();
+
+    /* 左上與左下古代兵器紋金色直角扣飾 */
+    const float c = 16.0f;
+    glLineWidth(3.0f);
+    glColor4f(1.0f, 0.85f, 0.36f, alpha);
+    glBegin(GL_LINES);
+    glVertex2f(x + 4.0f, y + 4.0f);       glVertex2f(x + 4.0f + c, y + 4.0f);
+    glVertex2f(x + 4.0f, y + 4.0f);       glVertex2f(x + 4.0f, y + 4.0f + c);
+    glVertex2f(x + 4.0f, y + h - 4.0f);   glVertex2f(x + 4.0f + c, y + h - 4.0f);
+    glVertex2f(x + 4.0f, y + h - 4.0f);   glVertex2f(x + 4.0f, y + h - 4.0f - c);
+    glEnd();
+    glLineWidth(1.0f);
+}
+
+static void draw_hud_tex_scaled(
+    HudTexId id,
+    float x, float y, float scale,
+    float r, float g, float b, float a
+) {
+    if ((int)id < 0 || (int)id >= HUD_TEX_COUNT) {
+        return;
+    }
+    const HudTexture *t = &g_hud_tex[id];
+    if (!t->uploaded || t->gl_id == 0 || a <= 0.001f) {
+        return;
+    }
+
+    float w = (float)t->draw_w * scale;
+    float h = (float)t->draw_h * scale;
+
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, t->gl_id);
+    glColor4f(r, g, b, a);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.0f, 0.0f);         glVertex2f(x, y);
+    glTexCoord2f(t->u_max, 0.0f);     glVertex2f(x + w, y);
+    glTexCoord2f(t->u_max, t->v_max); glVertex2f(x + w, y + h);
+    glTexCoord2f(0.0f, t->v_max);     glVertex2f(x, y + h);
+    glEnd();
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+static float measure_number_width(uint32_t value, float scale, float advance_factor) {
+    char buf[16];
+    int len = 0;
+    if (value == 0) {
+        buf[len++] = '0';
+    } else {
+        char rev[16];
+        int rlen = 0;
+        while (value > 0 && rlen < 15) {
+            rev[rlen++] = (char)('0' + (value % 10u));
+            value /= 10u;
+        }
+        for (int i = rlen - 1; i >= 0; --i) {
+            buf[len++] = rev[i];
+        }
+    }
+
+    float total_w = 0.0f;
+    for (int i = 0; i < len; ++i) {
+        int d = buf[i] - '0';
+        float dw = (float)g_hud_tex[HUD_TEX_DIGIT_0 + d].draw_w * scale;
+        total_w += (i + 1 < len) ? (dw * advance_factor) : dw;
+    }
+    return total_w;
+}
+
+static void draw_hud_number(
+    uint32_t value,
+    float x, float y, float scale, float advance_factor,
+    float r, float g, float b, float a
+) {
+    char buf[16];
+    int len = 0;
+    if (value == 0) {
+        buf[len++] = '0';
+    } else {
+        char rev[16];
+        int rlen = 0;
+        while (value > 0 && rlen < 15) {
+            rev[rlen++] = (char)('0' + (value % 10u));
+            value /= 10u;
+        }
+        for (int i = rlen - 1; i >= 0; --i) {
+            buf[len++] = rev[i];
+        }
+    }
+
+    float cur_x = x;
+    for (int i = 0; i < len; ++i) {
+        int d = buf[i] - '0';
+        HudTexId tid = (HudTexId)(HUD_TEX_DIGIT_0 + d);
+        draw_hud_tex_scaled(tid, cur_x, y, scale, r, g, b, a);
+        cur_x += (float)g_hud_tex[tid].draw_w * scale * advance_factor;
+    }
+}
+
+static void render_top_left_panel(const GameState *state) {
+    const float px = 38.0f;
+    const float py = 30.0f;
+    const float pw = 620.0f;
+    const float ph = 224.0f;
+    const float cut = 34.0f;
+
+    /* 1. 漆黑戰旗底板 + 暗紅內襯 + 金邊角飾 */
+    draw_chamfer_panel(px + 6.0f, py + 6.0f, pw, ph, cut, 0.02f, 0.01f, 0.01f, 0.55f);
+    draw_chamfer_panel(px, py, pw, ph, cut, 0.06f, 0.04f, 0.04f, 0.84f);
+    /* 頂部暗赤霞色漸層飾條 */
+    draw_slanted_bar(px + 2.0f, py + 2.0f, pw - 6.0f, 6.0f, 0.0f,
+                     0.62f, 0.08f, 0.06f, 0.95f,
+                     0.92f, 0.65f, 0.20f, 0.85f);
+    draw_gold_corner_frame(px, py, pw, ph, cut, 1.0f);
+
+    /* 2. 左上角遊戲標題「赤霞關・破城之戰」與赤金菱形印記 */
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(0.82f, 0.14f, 0.10f, 0.95f);
+    glBegin(GL_POLYGON);
+    glVertex2f(px + 26.0f, py + 28.0f);
+    glVertex2f(px + 37.0f, py + 39.0f);
+    glVertex2f(px + 26.0f, py + 50.0f);
+    glVertex2f(px + 15.0f, py + 39.0f);
+    glEnd();
+    glColor4f(1.0f, 0.84f, 0.34f, 0.95f);
+    glLineWidth(1.5f);
+    glBegin(GL_LINE_LOOP);
+    glVertex2f(px + 26.0f, py + 28.0f);
+    glVertex2f(px + 37.0f, py + 39.0f);
+    glVertex2f(px + 26.0f, py + 50.0f);
+    glVertex2f(px + 15.0f, py + 39.0f);
+    glEnd();
+    glLineWidth(1.0f);
+
+    draw_hud_tex_scaled(HUD_TEX_TITLE, px + 44.0f, py + 12.0f, 0.94f, 1.0f, 0.86f, 0.36f, 1.0f);
+
+    /* 標題下方燙金分隔線 */
+    draw_slanted_bar(px + 20.0f, py + 72.0f, pw - 66.0f, 2.0f, 0.0f,
+                     0.95f, 0.76f, 0.28f, 0.90f,
+                     0.55f, 0.10f, 0.08f, 0.25f);
+
+    /* 3. 目前模式印章（手動遊玩／自動展示） */
+    bool is_auto = (state->mode == GAME_MODE_AUTO_DEMO);
+    float badge_x = px + 432.0f;
+    float badge_y = py + 22.0f;
+    float badge_w = 140.0f;
+    float badge_h = 38.0f;
+    float mode_glow = g_hud_anim.mode_flash;
+    float auto_pulse = is_auto ? (0.5f + 0.5f * sinf(g_hud_anim.time * 4.2f)) : 0.0f;
+
+    if (is_auto) {
+        draw_slanted_bar(badge_x, badge_y, badge_w, badge_h, 8.0f,
+                         0.44f + 0.25f * mode_glow, 0.24f + 0.20f * auto_pulse, 0.04f, 0.92f,
+                         0.24f + 0.25f * mode_glow, 0.12f + 0.10f * auto_pulse, 0.03f, 0.92f);
+        draw_slanted_outline(badge_x, badge_y, badge_w, badge_h, 8.0f, 1.8f,
+                             1.0f, 0.84f, 0.34f, 0.95f);
+        float tw = (float)g_hud_tex[HUD_TEX_MODE_AUTO].draw_w * 0.88f;
+        float th = (float)g_hud_tex[HUD_TEX_MODE_AUTO].draw_h * 0.88f;
+        draw_hud_tex_scaled(HUD_TEX_MODE_AUTO,
+                            badge_x + (badge_w - tw) * 0.5f + 4.0f,
+                            badge_y + (badge_h - th) * 0.5f,
+                            0.88f, 1.0f, 0.92f, 0.55f, 1.0f);
+    } else {
+        draw_slanted_bar(badge_x, badge_y, badge_w, badge_h, 8.0f,
+                         0.46f + 0.25f * mode_glow, 0.07f, 0.06f, 0.92f,
+                         0.22f + 0.20f * mode_glow, 0.03f, 0.03f, 0.92f);
+        draw_slanted_outline(badge_x, badge_y, badge_w, badge_h, 8.0f, 1.8f,
+                             0.92f, 0.72f, 0.26f, 0.92f);
+        float tw = (float)g_hud_tex[HUD_TEX_MODE_MANUAL].draw_w * 0.88f;
+        float th = (float)g_hud_tex[HUD_TEX_MODE_MANUAL].draw_h * 0.88f;
+        draw_hud_tex_scaled(HUD_TEX_MODE_MANUAL,
+                            badge_x + (badge_w - tw) * 0.5f + 4.0f,
+                            badge_y + (badge_h - th) * 0.5f,
+                            0.88f, 1.0f, 0.92f, 0.78f, 1.0f);
+    }
+
+    /* 4. 呂布生命條（黑槽 + 延遲金紅扣血殘影 + 鮮赤主血條 + 金色刻度） */
+    float bar_x = px + 24.0f;
+    float bar_w = 528.0f;
+    float hp_label_y = py + 78.0f;
+    float hp_bar_y = py + 112.0f;
+    float hp_bar_h = 22.0f;
+    float slant = 10.0f;
+
+    draw_hud_tex_scaled(HUD_TEX_LUBU_HP, bar_x, hp_label_y, 0.86f, 1.0f, 0.90f, 0.74f, 1.0f);
+
+    /* 右側顯示精確血量數值 */
+    uint32_t cur_hp_int = (uint32_t)(fmaxf(0.0f, state->player.hp) + 0.5f);
+    uint32_t max_hp_int = (uint32_t)(((state->player.max_hp > 0.0f) ? state->player.max_hp : 100.0f) + 0.5f);
+    float num_scale = 0.24f;
+    float max_w = measure_number_width(max_hp_int, num_scale, 0.78f);
+    float slash_w = (float)g_hud_tex[HUD_TEX_SLASH_SEP].draw_w * 0.78f;
+    float cur_w = measure_number_width(cur_hp_int, num_scale, 0.78f);
+    float hp_num_right = bar_x + bar_w + slant;
+    float hp_num_y = hp_label_y + 2.0f;
+
+    draw_hud_number(max_hp_int, hp_num_right - max_w, hp_num_y, num_scale, 0.78f,
+                    0.82f, 0.72f, 0.54f, 0.92f);
+    draw_hud_tex_scaled(HUD_TEX_SLASH_SEP, hp_num_right - max_w - slash_w, hp_label_y + 1.0f, 0.78f,
+                        0.82f, 0.65f, 0.30f, 0.85f);
+    draw_hud_number(cur_hp_int, hp_num_right - max_w - slash_w - cur_w, hp_num_y, num_scale, 0.78f,
+                    1.0f, 0.92f, 0.75f, 1.0f);
+
+    draw_slanted_bar(bar_x, hp_bar_y, bar_w, hp_bar_h, slant,
+                     0.09f, 0.03f, 0.03f, 0.95f,
+                     0.04f, 0.02f, 0.02f, 0.95f);
+
+    if (g_hud_anim.hp_trail > g_hud_anim.hp_display + 0.002f) {
+        draw_slanted_bar(bar_x + 2.0f, hp_bar_y + 2.0f, (bar_w - 4.0f) * g_hud_anim.hp_trail, hp_bar_h - 4.0f, slant,
+                         0.85f, 0.56f, 0.14f, 0.90f,
+                         1.0f, 0.78f, 0.28f, 0.90f);
+    }
+
+    if (g_hud_anim.hp_display > 0.002f) {
+        float fill_w = (bar_w - 4.0f) * g_hud_anim.hp_display;
+        draw_slanted_bar(bar_x + 2.0f, hp_bar_y + 2.0f, fill_w, hp_bar_h - 4.0f, slant,
+                         0.54f, 0.05f, 0.05f, 0.98f,
+                         0.94f, 0.18f, 0.12f, 0.98f);
+        /* 血條上半高光 */
+        draw_slanted_bar(bar_x + 2.0f, hp_bar_y + 2.0f, fill_w, (hp_bar_h - 4.0f) * 0.38f, slant,
+                         1.0f, 0.45f, 0.30f, 0.36f,
+                         1.0f, 0.65f, 0.40f, 0.24f);
+    }
+
+    /* 生命條金色區段刻度 */
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(0.10f, 0.04f, 0.04f, 0.55f);
+    glLineWidth(1.5f);
+    glBegin(GL_LINES);
+    for (int seg = 1; seg < 4; ++seg) {
+        float sx = bar_x + bar_w * ((float)seg * 0.25f);
+        glVertex2f(sx + slant, hp_bar_y + 2.0f);
+        glVertex2f(sx, hp_bar_y + hp_bar_h - 2.0f);
+    }
+    glEnd();
+    draw_slanted_outline(bar_x, hp_bar_y, bar_w, hp_bar_h, slant, 1.8f,
+                         0.90f, 0.70f, 0.26f, 0.95f);
+
+    /* 5. 無雙／炎爆能量條（熔金炎浪漸層 + 流動火光 + 滿格脈衝） */
+    float ult_label_y = py + 144.0f;
+    float ult_bar_y = py + 178.0f;
+    float ult_bar_h = 18.0f;
+    bool ult_full = (g_hud_anim.ult_display >= 0.995f);
+    float full_pulse = ult_full ? (0.5f + 0.5f * sinf(g_hud_anim.time * 6.5f)) : 0.0f;
+
+    draw_hud_tex_scaled(HUD_TEX_ULT_LABEL, bar_x, ult_label_y, 0.84f,
+                        1.0f, 0.84f, 0.36f, 1.0f);
+
+    if (ult_full) {
+        draw_hud_tex_scaled(HUD_TEX_ULT_READY, bar_x + 150.0f, ult_label_y + 1.0f, 0.84f,
+                            1.0f, 0.55f + 0.45f * full_pulse, 0.16f + 0.30f * full_pulse, 1.0f);
+    }
+
+    /* 右下擊破數（擊破 XXX） */
+    float kills_num_w = measure_number_width(state->combat.kill_count, 0.24f, 0.78f);
+    float kills_lbl_w = (float)g_hud_tex[HUD_TEX_KILLS_LABEL].draw_w * 0.82f;
+    draw_hud_tex_scaled(HUD_TEX_KILLS_LABEL, hp_num_right - kills_num_w - kills_lbl_w - 4.0f,
+                        ult_label_y + 1.0f, 0.82f, 0.92f, 0.72f, 0.32f, 0.95f);
+    draw_hud_number(state->combat.kill_count, hp_num_right - kills_num_w,
+                    ult_label_y + 2.0f, 0.24f, 0.78f, 1.0f, 0.88f, 0.44f, 1.0f);
+
+    if (ult_full) {
+        /* 滿格炎爆外發光光暈 */
+        draw_slanted_bar(bar_x - 3.0f, ult_bar_y - 3.0f, bar_w + 6.0f, ult_bar_h + 6.0f, slant,
+                         1.0f, 0.48f, 0.08f, 0.18f + 0.26f * full_pulse,
+                         1.0f, 0.86f, 0.22f, 0.22f + 0.30f * full_pulse);
+    }
+
+    draw_slanted_bar(bar_x, ult_bar_y, bar_w, ult_bar_h, slant,
+                     0.08f, 0.05f, 0.02f, 0.95f,
+                     0.04f, 0.02f, 0.01f, 0.95f);
+
+    if (g_hud_anim.ult_display > 0.002f) {
+        float fill_w = (bar_w - 4.0f) * g_hud_anim.ult_display;
+        draw_slanted_bar(bar_x + 2.0f, ult_bar_y + 2.0f, fill_w, ult_bar_h - 4.0f, slant,
+                         0.76f, 0.22f, 0.04f, 0.98f,
+                         1.0f, 0.78f + 0.16f * full_pulse, 0.18f + 0.14f * full_pulse, 0.98f);
+
+        /* 動態流光掃過能量條 */
+        float sweep = fmodf(g_hud_anim.time * 0.65f, 1.35f) - 0.15f;
+        float sx = bar_x + 2.0f + fill_w * sweep;
+        float sw = fminf(68.0f, fill_w * 0.32f);
+        if (sx > bar_x + 2.0f && sx + sw < bar_x + 2.0f + fill_w) {
+            draw_slanted_bar(sx, ult_bar_y + 2.0f, sw, ult_bar_h - 4.0f, slant,
+                             1.0f, 0.95f, 0.62f, 0.0f,
+                             1.0f, 0.95f, 0.68f, 0.48f);
+        }
+    }
+
+    draw_slanted_outline(bar_x, ult_bar_y, bar_w, ult_bar_h, slant, 1.6f,
+                         ult_full ? 1.0f : 0.86f,
+                         ult_full ? (0.82f + 0.18f * full_pulse) : 0.66f,
+                         ult_full ? 0.30f : 0.22f,
+                         0.95f);
+}
+
+static void render_low_hp_vignette(void) {
+    if (g_hud_anim.low_hp_pulse <= 0.01f) {
+        return;
+    }
+
+    float wave = 0.55f + 0.45f * sinf(g_hud_anim.time * 5.2f);
+    float edge_a = clampf(g_hud_anim.low_hp_pulse * (0.20f + 0.22f * wave), 0.0f, 0.48f);
+    const float border_x = 120.0f;
+    const float border_y = 85.0f;
+
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    /* 上緣赤紅警示光暈 */
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a);
+    glVertex2f(0.0f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W, 0.0f);
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W, border_y);
+    glVertex2f(0.0f, border_y);
+
+    /* 下緣赤紅警示光暈 */
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(0.0f, HUD_VIRTUAL_H - border_y);
+    glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H - border_y);
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a);
+    glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H);
+    glVertex2f(0.0f, HUD_VIRTUAL_H);
+
+    /* 左緣赤紅警示光暈 */
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a * 0.85f);
+    glVertex2f(0.0f, 0.0f);
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(border_x, 0.0f);
+    glVertex2f(border_x, HUD_VIRTUAL_H);
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a * 0.85f);
+    glVertex2f(0.0f, HUD_VIRTUAL_H);
+
+    /* 右緣赤紅警示光暈 */
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W - border_x, 0.0f);
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a * 0.85f);
+    glVertex2f(HUD_VIRTUAL_W, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H);
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W - border_x, HUD_VIRTUAL_H);
+    glEnd();
+}
+
+static void render_combo_panel(const GameState *state) {
+    float alpha = g_hud_anim.combo_alpha;
+    uint32_t combo = g_hud_anim.displayed_combo;
+    if (alpha <= 0.005f || combo == 0) {
+        return;
+    }
+
+    const float right_anchor = HUD_VIRTUAL_W - 64.0f;
+    const float base_center_y = 372.0f;
+    const float base_scale = 1.38f;
+    const float anim_scale = base_scale * g_hud_anim.combo_scale;
+    const float flash = g_hud_anim.combo_flash;
+
+    /* 依據連擊段數提升帝王金／赤炎金色階 */
+    float tier_glow = 0.0f;
+    float r_num = 1.0f;
+    float g_num = 0.86f;
+    float b_num = 0.30f;
+    if (combo >= 30u) {
+        float fire_wave = 0.5f + 0.5f * sinf(g_hud_anim.time * 8.0f);
+        tier_glow = 0.45f + 0.25f * fire_wave;
+        r_num = 1.0f;
+        g_num = 0.72f + 0.22f * fire_wave;
+        b_num = 0.16f + 0.20f * fire_wave;
+    } else if (combo >= 10u) {
+        tier_glow = 0.26f;
+        r_num = 1.0f;
+        g_num = 0.82f;
+        b_num = 0.22f;
+    }
+
+    /* 命中瞬間向亮金白爆閃 */
+    r_num = clampf(r_num + flash * 0.20f, 0.0f, 1.0f);
+    g_num = clampf(g_num + flash * 0.16f, 0.0f, 1.0f);
+    b_num = clampf(b_num + flash * 0.48f, 0.0f, 1.0f);
+
+    float base_num_w = measure_number_width(combo, base_scale, 0.72f);
+    float base_num_h = (float)g_hud_tex[HUD_TEX_DIGIT_0].draw_h * base_scale;
+    float scaled_num_w = measure_number_width(combo, anim_scale, 0.72f);
+    float scaled_num_h = (float)g_hud_tex[HUD_TEX_DIGIT_0].draw_h * anim_scale;
+
+    /* 1. 右側墨黑赤紅刀鋒緞帶底襯（向左漸隱） */
+    float ribbon_w = fmaxf(290.0f, base_num_w + 110.0f);
+    float ribbon_x = right_anchor - ribbon_w;
+    float ribbon_y = base_center_y - base_num_h * 0.52f;
+    float ribbon_h = base_num_h + 76.0f;
+
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    glColor4f(0.05f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(ribbon_x + 28.0f, ribbon_y);
+    glColor4f(0.10f + 0.28f * flash, 0.03f + 0.05f * flash, 0.03f, 0.78f * alpha);
+    glVertex2f(right_anchor + 24.0f, ribbon_y);
+    glColor4f(0.18f + 0.25f * flash, 0.04f, 0.03f, 0.82f * alpha);
+    glVertex2f(right_anchor + 6.0f, ribbon_y + ribbon_h);
+    glColor4f(0.05f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(ribbon_x, ribbon_y + ribbon_h);
+    glEnd();
+
+    /* 上下赤金刀鋒裝飾線 */
+    draw_slanted_bar(ribbon_x + 36.0f, ribbon_y + 2.0f, ribbon_w - 18.0f, 3.0f, 0.0f,
+                     0.75f, 0.14f, 0.08f, 0.0f,
+                     1.0f, 0.82f + 0.15f * flash, 0.28f + 0.30f * flash, 0.92f * alpha);
+    draw_slanted_bar(ribbon_x + 12.0f, ribbon_y + ribbon_h - 4.0f, ribbon_w - 8.0f, 3.0f, 0.0f,
+                     0.75f, 0.14f, 0.08f, 0.0f,
+                     0.92f, 0.22f + 0.40f * flash, 0.10f, 0.92f * alpha);
+
+    /* 2. 以靜止中心點為基準進行放大跳動繪製，避免數字偏移晃動 */
+    float center_x = right_anchor - base_num_w * 0.5f;
+    float num_x = center_x - scaled_num_w * 0.5f;
+    float num_y = base_center_y - scaled_num_h * 0.5f - 8.0f;
+
+    /* 命中金光殘影／高連擊赤金光暈 */
+    float halo_a = (flash * 0.55f + tier_glow * 0.42f) * alpha;
+    if (halo_a > 0.01f) {
+        float halo_scale = anim_scale * (1.06f + 0.10f * flash);
+        float halo_w = measure_number_width(combo, halo_scale, 0.72f);
+        float halo_h = (float)g_hud_tex[HUD_TEX_DIGIT_0].draw_h * halo_scale;
+        draw_hud_number(
+            combo,
+            center_x - halo_w * 0.5f,
+            base_center_y - halo_h * 0.5f - 8.0f,
+            halo_scale,
+            0.72f,
+            1.0f, 0.52f + 0.35f * flash, 0.10f,
+            halo_a
+        );
+    }
+
+    /* 主體大型金色連擊數字 */
+    draw_hud_number(combo, num_x, num_y, anim_scale, 0.72f, r_num, g_num, b_num, alpha);
+
+    /* 3. 「連擊」書法金字標籤與剩餘連擊倒數條 */
+    float lbl_scale = 0.96f + 0.10f * flash;
+    float lbl_w = (float)g_hud_tex[HUD_TEX_COMBO_LABEL].draw_w * lbl_scale;
+    float lbl_x = right_anchor - lbl_w - 4.0f;
+    float lbl_y = base_center_y + base_num_h * 0.36f;
+
+    draw_hud_tex_scaled(HUD_TEX_COMBO_LABEL, lbl_x, lbl_y, lbl_scale,
+                        1.0f, 0.84f + 0.12f * flash, 0.34f + 0.20f * flash, alpha);
+
+    float timer_w = fmaxf(165.0f, ribbon_w * 0.62f);
+    float timer_h = 8.0f;
+    float timer_x = right_anchor - timer_w;
+    float timer_y = lbl_y + (float)g_hud_tex[HUD_TEX_COMBO_LABEL].draw_h * 0.96f + 4.0f;
+    float timer_ratio = (state->combat.combo_count > 0 && g_hud_anim.combo_timer_peak > 0.001f)
+        ? clampf(state->combat.combo_reset_timer / g_hud_anim.combo_timer_peak, 0.0f, 1.0f)
+        : 0.0f;
+
+    draw_slanted_bar(timer_x, timer_y, timer_w, timer_h, 6.0f,
+                     0.08f, 0.03f, 0.03f, 0.85f * alpha,
+                     0.04f, 0.02f, 0.02f, 0.85f * alpha);
+    if (timer_ratio > 0.005f) {
+        draw_slanted_bar(timer_x + 1.0f, timer_y + 1.0f, (timer_w - 2.0f) * timer_ratio, timer_h - 2.0f, 6.0f,
+                         0.82f, 0.16f, 0.08f, 0.95f * alpha,
+                         1.0f, 0.84f, 0.28f, 0.98f * alpha);
+    }
+    draw_slanted_outline(timer_x, timer_y, timer_w, timer_h, 6.0f, 1.2f,
+                         0.90f, 0.70f, 0.24f, 0.85f * alpha);
+}
+
+/* =========================================================================
+ * 公開介面實作
+ * ========================================================================= */
+
 void ui_audio_init(void) {
-    /* Initialize Traditional Chinese HUD fonts and procedural/embedded SFX synthesizer in feat/ui-audio */
+    init_sfx_bank();
+    init_audio_mixer();
+    init_hud_textures();
+    reset_hud_anim_state();
 }
 
 void ui_audio_play_sfx(SoundEffectId sfx) {
-    (void)sfx;
+    if ((int)sfx < 0 || (int)sfx >= SFX_COUNT) {
+        return;
+    }
+    if (!g_sfx_synthesized) {
+        init_sfx_bank();
+    }
+    if (!g_mixer.device_open || !g_mixer.lock_ready) {
+        return;
+    }
+
+    EnterCriticalSection(&g_mixer.lock);
+
+    int slot = -1;
+    uint32_t oldest_age = 0xFFFFFFFFu;
+    int oldest_slot = 0;
+
+    for (int i = 0; i < AUDIO_MAX_VOICES; ++i) {
+        if (!g_mixer.voices[i].active) {
+            slot = i;
+            break;
+        }
+        if (g_mixer.voices[i].age < oldest_age) {
+            oldest_age = g_mixer.voices[i].age;
+            oldest_slot = i;
+        }
+    }
+    if (slot < 0) {
+        slot = oldest_slot;
+    }
+
+    /* 細微音高與立體聲偏擺變化，避免連續揮擊聽起來生硬重複 */
+    float pitch_jitter = (sfx == SFX_WAR_DRUM || sfx == SFX_EXPLOSION) ? 0.03f : 0.07f;
+    float pan = (sfx == SFX_WAR_DRUM || sfx == SFX_EXPLOSION)
+        ? 0.0f
+        : rng_next_signed(&g_mixer.rng) * 0.25f;
+    float gain = g_sfx_bank[sfx].default_gain;
+
+    AudioVoice *v = &g_mixer.voices[slot];
+    v->active = true;
+    v->sfx = sfx;
+    v->pos = 0.0f;
+    v->pitch = 1.0f + rng_next_signed(&g_mixer.rng) * pitch_jitter;
+    v->gain_l = gain * (1.0f - fmaxf(0.0f, pan));
+    v->gain_r = gain * (1.0f + fminf(0.0f, pan));
+    v->age = ++g_mixer.voice_seq;
+
+    LeaveCriticalSection(&g_mixer.lock);
+
+    if (g_mixer.wake_event) {
+        SetEvent(g_mixer.wake_event);
+    }
 }
 
 void ui_audio_update(const GameState *state, float dt) {
-    (void)state;
-    (void)dt;
+    if (!state) {
+        return;
+    }
+
+    /* HUD 動畫嚴格依據傳入 dt 計算，不受 combat.time_scale 慢動作影響 */
+    float step = clampf(dt, 0.0f, 0.1f);
+    float hp_ratio = compute_hp_ratio(state);
+    float ult_ratio = compute_ult_ratio(state);
+
+    if (!g_hud_anim.initialized) {
+        reset_hud_anim_state();
+        g_hud_anim.hp_display = hp_ratio;
+        g_hud_anim.hp_trail = hp_ratio;
+        g_hud_anim.ult_display = ult_ratio;
+        g_hud_anim.prev_combo = state->combat.combo_count;
+        g_hud_anim.displayed_combo = state->combat.combo_count;
+        g_hud_anim.combo_alpha = (state->combat.combo_count > 0) ? 1.0f : 0.0f;
+        g_hud_anim.prev_mode = state->mode;
+        g_hud_anim.initialized = true;
+    }
+
+    g_hud_anim.time += step;
+
+    /* 生命條與延遲扣血殘影平滑追蹤 */
+    float hp_lerp = 1.0f - expf(-step * 14.0f);
+    g_hud_anim.hp_display += (hp_ratio - g_hud_anim.hp_display) * hp_lerp;
+    if (g_hud_anim.hp_trail < g_hud_anim.hp_display) {
+        g_hud_anim.hp_trail = g_hud_anim.hp_display;
+    } else {
+        float trail_lerp = 1.0f - expf(-step * 3.2f);
+        g_hud_anim.hp_trail += (g_hud_anim.hp_display - g_hud_anim.hp_trail) * trail_lerp;
+    }
+
+    /* 無雙／炎爆能量條平滑追蹤 */
+    float ult_lerp = 1.0f - expf(-step * 10.0f);
+    g_hud_anim.ult_display += (ult_ratio - g_hud_anim.ult_display) * ult_lerp;
+
+    /* 模式切換閃光回饋 */
+    if (state->mode != g_hud_anim.prev_mode) {
+        g_hud_anim.prev_mode = state->mode;
+        g_hud_anim.mode_flash = 1.0f;
+    }
+    g_hud_anim.mode_flash = fmaxf(0.0f, g_hud_anim.mode_flash - step * 2.8f);
+
+    /* 連擊數增加時觸發彈性放大跳動動畫與金光爆閃 */
+    uint32_t combo = state->combat.combo_count;
+    if (combo > g_hud_anim.prev_combo) {
+        g_hud_anim.displayed_combo = combo;
+        g_hud_anim.combo_pop_time = 0.0f;
+        g_hud_anim.combo_flash = 1.0f;
+    } else if (combo > 0) {
+        g_hud_anim.displayed_combo = combo;
+    }
+    g_hud_anim.prev_combo = combo;
+
+    if (combo > 0) {
+        g_hud_anim.combo_alpha = clampf(g_hud_anim.combo_alpha + step * 9.0f, 0.0f, 1.0f);
+        if (state->combat.combo_reset_timer > g_hud_anim.combo_timer_peak) {
+            g_hud_anim.combo_timer_peak = state->combat.combo_reset_timer;
+        }
+    } else {
+        g_hud_anim.combo_alpha = clampf(g_hud_anim.combo_alpha - step * 2.4f, 0.0f, 1.0f);
+    }
+
+    g_hud_anim.combo_pop_time += step;
+    float bounce = expf(-g_hud_anim.combo_pop_time * 9.5f)
+                 * (0.58f * cosf(g_hud_anim.combo_pop_time * 18.0f) + 0.14f);
+    g_hud_anim.combo_scale = 1.0f + fmaxf(-0.06f, bounce);
+    g_hud_anim.combo_flash = fmaxf(0.0f, g_hud_anim.combo_flash - step * 4.5f);
+
+    /* 瀕危低血量脈動強度（血量低於 30% 時啟動） */
+    float target_low = (hp_ratio < 0.30f) ? ((0.30f - hp_ratio) / 0.30f) : 0.0f;
+    g_hud_anim.low_hp_pulse += (target_low - g_hud_anim.low_hp_pulse) * (1.0f - expf(-step * 6.0f));
 }
 
 void ui_audio_render_hud(const GameState *state) {
-    (void)state;
-    /* Render top-left title, right-side large golden combo counter, and black/red/gold HUD */
+    if (!state || wglGetCurrentContext() == NULL) {
+        return;
+    }
+
+    if (!g_hud_baked) {
+        init_hud_textures();
+    } else {
+        upload_hud_textures_if_ready();
+    }
+
+    /* 若外部 3D 渲染啟用了 GLSL Shader，暫時切換回固定管線繪製 2D HUD 後還原 */
+    GLint prev_program = 0;
+    if (g_gl_use_program != NULL) {
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prev_program);
+        if (prev_program != 0) {
+            g_gl_use_program(0);
+        }
+    }
+
+    glPushAttrib(
+        GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_CURRENT_BIT |
+        GL_TEXTURE_BIT | GL_LINE_BIT | GL_POLYGON_BIT
+    );
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_FOG);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(0.0, (double)HUD_VIRTUAL_W, (double)HUD_VIRTUAL_H, 0.0, -1.0, 1.0);
+
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    render_low_hp_vignette();
+    render_top_left_panel(state);
+    render_combo_panel(state);
+
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+
+    glPopAttrib();
+
+    if (g_gl_use_program != NULL && prev_program != 0) {
+        g_gl_use_program((GLuint)prev_program);
+    }
 }
 
 void ui_audio_shutdown(void) {
-    /* Release audio device and UI resources */
+    shutdown_hud_textures();
+    shutdown_audio_mixer();
+    reset_hud_anim_state();
+    g_gl_use_program = NULL;
+    g_gl_procs_loaded = false;
 }
