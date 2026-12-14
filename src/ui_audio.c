@@ -20,9 +20,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ui_audio.h"
+
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
 
 /* =========================================================================
  * 共用數學與音訊常數定義
@@ -554,12 +559,354 @@ static void shutdown_audio_mixer(void) {
 }
 
 /* =========================================================================
- * 公開介面（後續提交將接續實作 GDI 貼圖與 HUD 渲染）
+ * Windows GDI 繁體中文字型與數字 OpenGL 貼圖預繪系統（無外部 .ttf 依賴）
+ * ========================================================================= */
+
+typedef enum {
+    HUD_TEX_TITLE = 0,       /* 赤霞關・破城之戰 */
+    HUD_TEX_LUBU_HP,         /* 呂布・生命 */
+    HUD_TEX_ULT_LABEL,       /* 無雙／炎爆 */
+    HUD_TEX_ULT_READY,       /* 炎爆就緒 */
+    HUD_TEX_MODE_MANUAL,     /* 手動遊玩 */
+    HUD_TEX_MODE_AUTO,       /* 自動展示 */
+    HUD_TEX_COMBO_LABEL,     /* 連擊 */
+    HUD_TEX_KILLS_LABEL,     /* 擊破 */
+    HUD_TEX_SLASH_SEP,       /* / */
+    HUD_TEX_DIGIT_0,
+    HUD_TEX_DIGIT_1,
+    HUD_TEX_DIGIT_2,
+    HUD_TEX_DIGIT_3,
+    HUD_TEX_DIGIT_4,
+    HUD_TEX_DIGIT_5,
+    HUD_TEX_DIGIT_6,
+    HUD_TEX_DIGIT_7,
+    HUD_TEX_DIGIT_8,
+    HUD_TEX_DIGIT_9,
+    HUD_TEX_COUNT
+} HudTexId;
+
+typedef struct {
+    GLuint gl_id;
+    int tex_w;
+    int tex_h;
+    int draw_w;
+    int draw_h;
+    float u_max;
+    float v_max;
+    uint8_t *rgba;
+    bool uploaded;
+} HudTexture;
+
+static HudTexture g_hud_tex[HUD_TEX_COUNT];
+static bool g_hud_baked = false;
+
+static int next_pow2(int v) {
+    int p = 1;
+    while (p < v && p < 2048) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static bool wstr_ieq(const wchar_t *a, const wchar_t *b) {
+    while (*a && *b) {
+        wchar_t ca = *a++;
+        wchar_t cb = *b++;
+        if (ca >= L'A' && ca <= L'Z') ca = (wchar_t)(ca - L'A' + L'a');
+        if (cb >= L'A' && cb <= L'Z') cb = (wchar_t)(cb - L'A' + L'a');
+        if (ca != cb) return false;
+    }
+    return (*a == 0 && *b == 0);
+}
+
+static HFONT create_best_cjk_font(HDC hdc, int font_px, int weight, bool prefer_calligraphy) {
+    static const wchar_t *k_calligraphy_faces[] = {
+        L"DFKai-SB",
+        L"KaiTi",
+        L"Microsoft JhengHei",
+        L"PMingLiU",
+        L"SimSun"
+    };
+    static const wchar_t *k_ui_faces[] = {
+        L"Microsoft JhengHei",
+        L"DFKai-SB",
+        L"PMingLiU",
+        L"KaiTi",
+        L"SimSun"
+    };
+
+    const wchar_t *const *candidates = prefer_calligraphy ? k_calligraphy_faces : k_ui_faces;
+    const size_t count = prefer_calligraphy
+        ? (sizeof(k_calligraphy_faces) / sizeof(k_calligraphy_faces[0]))
+        : (sizeof(k_ui_faces) / sizeof(k_ui_faces[0]));
+
+    for (size_t i = 0; i < count; ++i) {
+        HFONT f = CreateFontW(
+            -font_px, 0, 0, 0,
+            weight,
+            FALSE, FALSE, FALSE,
+            CHINESEBIG5_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_ROMAN,
+            candidates[i]
+        );
+        if (!f) {
+            continue;
+        }
+        HGDIOBJ old = SelectObject(hdc, f);
+        wchar_t actual[64];
+        memset(actual, 0, sizeof(actual));
+        GetTextFaceW(hdc, 63, actual);
+        SelectObject(hdc, old);
+
+        if (wstr_ieq(actual, candidates[i])) {
+            return f;
+        }
+        DeleteObject(f);
+    }
+
+    /* 後備字型：交由系統自動挑選繁中字體 */
+    return CreateFontW(
+        -font_px, 0, 0, 0,
+        weight,
+        FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE,
+        L""
+    );
+}
+
+static void bake_gdi_text_texture(
+    HudTexture *dst,
+    HDC hdc,
+    const wchar_t *text,
+    int font_px,
+    int weight,
+    int outline_px,
+    bool prefer_calligraphy
+) {
+    memset(dst, 0, sizeof(*dst));
+
+    HFONT font = create_best_cjk_font(hdc, font_px, weight, prefer_calligraphy);
+    if (!font) {
+        return;
+    }
+
+    HGDIOBJ old_font = SelectObject(hdc, font);
+
+    RECT measure = { 0, 0, 0, 0 };
+    DrawTextW(hdc, text, -1, &measure, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+
+    int pad = outline_px + 6;
+    int text_w = (int)(measure.right - measure.left);
+    int text_h = (int)(measure.bottom - measure.top);
+    if (text_w < 8) text_w = 8;
+    if (text_h < 8) text_h = 8;
+
+    int draw_w = text_w + pad * 2;
+    int draw_h = text_h + pad * 2;
+    int tex_w = next_pow2(draw_w);
+    int tex_h = next_pow2(draw_h);
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = tex_w;
+    bmi.bmiHeader.biHeight = -tex_h; /* Top-down DIB，與 HUD 螢幕座標一致 */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *dib_bits = NULL;
+    HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &dib_bits, NULL, 0);
+    if (!bmp || !dib_bits) {
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+        return;
+    }
+
+    HGDIOBJ old_bmp = SelectObject(hdc, bmp);
+    memset(dib_bits, 0, (size_t)tex_w * (size_t)tex_h * 4u);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+
+    RECT draw_rc;
+    draw_rc.left = pad;
+    draw_rc.top = pad;
+    draw_rc.right = pad + text_w + 4;
+    draw_rc.bottom = pad + text_h + 4;
+    DrawTextW(hdc, text, -1, &draw_rc, DT_SINGLELINE | DT_LEFT | DT_TOP | DT_NOPREFIX);
+    GdiFlush();
+
+    uint8_t *rgba = (uint8_t *)calloc((size_t)tex_w * (size_t)tex_h * 4u, 1u);
+    if (rgba) {
+        const uint8_t *src = (const uint8_t *)dib_bits;
+
+        for (int y = 0; y < draw_h; ++y) {
+            /* 細微金屬縱向高光漸層（上亮下沉），套用 glColor4f 金色時更有立體感 */
+            float v_grad = (draw_h > 1) ? ((float)y / (float)(draw_h - 1)) : 0.0f;
+            float sheen = 1.0f - 0.16f * v_grad;
+
+            for (int x = 0; x < draw_w; ++x) {
+                size_t idx = ((size_t)y * (size_t)tex_w + (size_t)x) * 4u;
+                float fg = (float)src[idx + 1] * (1.0f / 255.0f);
+
+                /* 計算墨黑外描邊與右下微陰影，確保在夕陽火海背景依然清晰 */
+                float outline = 0.0f;
+                for (int dy = -outline_px; dy <= outline_px; ++dy) {
+                    int sy = y + dy;
+                    if (sy < 0 || sy >= draw_h) continue;
+                    for (int dx = -outline_px; dx <= outline_px; ++dx) {
+                        if (dx * dx + dy * dy > outline_px * outline_px + 1) continue;
+                        int sx = x + dx;
+                        if (sx < 0 || sx >= draw_w) continue;
+                        size_t sidx = ((size_t)sy * (size_t)tex_w + (size_t)sx) * 4u;
+                        float cov = (float)src[sidx + 1] * (1.0f / 255.0f);
+                        if (cov > outline) {
+                            outline = cov;
+                        }
+                    }
+                }
+
+                /* 右下柔化投影 */
+                float shadow = 0.0f;
+                int sh_x = x - 2;
+                int sh_y = y - 2;
+                if (sh_x >= 0 && sh_x < draw_w && sh_y >= 0 && sh_y < draw_h) {
+                    size_t sh_idx = ((size_t)sh_y * (size_t)tex_w + (size_t)sh_x) * 4u;
+                    shadow = (float)src[sh_idx + 1] * (0.72f / 255.0f);
+                }
+
+                float bg_a = fmaxf(outline * 0.92f, shadow);
+                float out_a = fg + bg_a * (1.0f - fg);
+
+                if (out_a > 0.001f) {
+                    /* 前景保持明亮白色（方便 glColor4f 染色），描邊為深墨色 */
+                    float r = (fg * 255.0f * sheen + (1.0f - fg) * bg_a * 16.0f) / out_a;
+                    float g = (fg * 250.0f * sheen + (1.0f - fg) * bg_a * 10.0f) / out_a;
+                    float b = (fg * 238.0f * sheen + (1.0f - fg) * bg_a * 8.0f) / out_a;
+                    rgba[idx + 0] = (uint8_t)clampf(r, 0.0f, 255.0f);
+                    rgba[idx + 1] = (uint8_t)clampf(g, 0.0f, 255.0f);
+                    rgba[idx + 2] = (uint8_t)clampf(b, 0.0f, 255.0f);
+                    rgba[idx + 3] = (uint8_t)clampf(out_a * 255.0f, 0.0f, 255.0f);
+                }
+            }
+        }
+
+        dst->tex_w = tex_w;
+        dst->tex_h = tex_h;
+        dst->draw_w = draw_w;
+        dst->draw_h = draw_h;
+        dst->u_max = (float)draw_w / (float)tex_w;
+        dst->v_max = (float)draw_h / (float)tex_h;
+        dst->rgba = rgba;
+        dst->uploaded = false;
+    }
+
+    SelectObject(hdc, old_bmp);
+    DeleteObject(bmp);
+    SelectObject(hdc, old_font);
+    DeleteObject(font);
+}
+
+static void upload_hud_textures_if_ready(void) {
+    if (!g_hud_baked || wglGetCurrentContext() == NULL) {
+        return;
+    }
+
+    for (int i = 0; i < HUD_TEX_COUNT; ++i) {
+        HudTexture *t = &g_hud_tex[i];
+        if (t->uploaded || !t->rgba || t->tex_w <= 0 || t->tex_h <= 0) {
+            continue;
+        }
+
+        glGenTextures(1, &t->gl_id);
+        glBindTexture(GL_TEXTURE_2D, t->gl_id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA,
+            t->tex_w,
+            t->tex_h,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            t->rgba
+        );
+        t->uploaded = true;
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+static void init_hud_textures(void) {
+    if (g_hud_baked) {
+        upload_hud_textures_if_ready();
+        return;
+    }
+
+    HDC hdc = CreateCompatibleDC(NULL);
+    if (!hdc) {
+        return;
+    }
+
+    /* 使用標準 UTF-16 編碼常數，避免任何原始碼編碼頁造成繁體中文亂碼 */
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_TITLE],       hdc, L"\x8D64\x971E\x95DC\x30FB\x7834\x57CE\x4E4B\x6230", 44, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_LUBU_HP],     hdc, L"\x5442\x5E03\x30FB\x751F\x547D", 23, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_ULT_LABEL],   hdc, L"\x7121\x96D9\xFF0F\x708E\x7206", 23, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_ULT_READY],   hdc, L"\x708E\x7206\x5C31\x7DD2", 21, FW_HEAVY, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MODE_MANUAL], hdc, L"\x624B\x52D5\x904A\x73A9", 21, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MODE_AUTO],   hdc, L"\x81EA\x52D5\x5C55\x793A", 21, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_COMBO_LABEL], hdc, L"\x9023\x64CA", 38, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_KILLS_LABEL], hdc, L"\x64CA\x7834", 21, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_SLASH_SEP],   hdc, L"/", 24, FW_BOLD, 2, false);
+
+    for (int d = 0; d < 10; ++d) {
+        wchar_t digit_str[2];
+        digit_str[0] = (wchar_t)(L'0' + d);
+        digit_str[1] = L'\0';
+        bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIGIT_0 + d], hdc, digit_str, 96, FW_HEAVY, 3, true);
+    }
+
+    DeleteDC(hdc);
+    g_hud_baked = true;
+
+    upload_hud_textures_if_ready();
+}
+
+static void shutdown_hud_textures(void) {
+    bool has_gl = (wglGetCurrentContext() != NULL);
+
+    for (int i = 0; i < HUD_TEX_COUNT; ++i) {
+        HudTexture *t = &g_hud_tex[i];
+        if (has_gl && t->uploaded && t->gl_id != 0) {
+            glDeleteTextures(1, &t->gl_id);
+        }
+        if (t->rgba) {
+            free(t->rgba);
+        }
+        memset(t, 0, sizeof(*t));
+    }
+    g_hud_baked = false;
+}
+
+/* =========================================================================
+ * 公開介面（後續提交將接續實作黑紅金古代戰場 HUD 與連擊跳動動畫）
  * ========================================================================= */
 
 void ui_audio_init(void) {
     init_sfx_bank();
     init_audio_mixer();
+    init_hud_textures();
 }
 
 void ui_audio_play_sfx(SoundEffectId sfx) {
@@ -626,5 +973,6 @@ void ui_audio_render_hud(const GameState *state) {
 }
 
 void ui_audio_shutdown(void) {
+    shutdown_hud_textures();
     shutdown_audio_mixer();
 }
