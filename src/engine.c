@@ -76,6 +76,9 @@ static void update_back_tracking_camera(GameState *state, float real_dt) {
         p.y + cam_height,
         p.z + cosf(s_plat.cam_orbit_yaw) * base_dist
     };
+    desired_pos.x = engine_clampf(desired_pos.x, -30.8f, 30.8f);
+    if (desired_pos.z < -25.2f) desired_pos.z = -25.2f;
+    if (desired_pos.z > 46.0f) desired_pos.z = 46.0f;
 
     float smooth = engine_clampf(real_dt * 10.0f, 0.0f, 1.0f);
     cam->target = vec3_lerp(cam->target, desired_target, smooth);

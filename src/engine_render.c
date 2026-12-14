@@ -292,6 +292,8 @@ static MeshGPU upload_mesh(const EngineVertex *verts, int vcount, const unsigned
     g_gl.glVertexAttribDivisor(8, 1);
 
     g_gl.glBindVertexArray(0);
+    g_gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    g_gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     return m;
 }
 
@@ -445,6 +447,7 @@ int engine_render_init(int width, int height) {
     g_gl.glBufferData(GL_ARRAY_BUFFER,
                       (GLsizeiptr)(ENGINE_MAX_BATCH_INSTANCES * sizeof(EngineInstanceData)),
                       NULL, GL_DYNAMIC_DRAW);
+    g_gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     s_r.meshes[ENGINE_MESH_CUBE] = build_cube_mesh();
     s_r.meshes[ENGINE_MESH_CYLINDER] = build_cylinder_mesh();
@@ -611,8 +614,25 @@ void engine_render_begin_hdr_pass(void) {
 void engine_render_sync_fixed_pipeline(void) {
     g_gl.glUseProgram(0);
     g_gl.glBindVertexArray(0);
+    g_gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    g_gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+    g_gl.glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
     g_gl.glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_CULL_FACE);
+
+    /* Default sunset lighting for fixed-pipeline batches (e.g. enemy soldiers) */
+    const GLfloat sun_pos[4] = {-0.36f, 1.0f, -0.84f, 0.0f};
+    const GLfloat sun_diff[4] = {1.0f, 0.78f, 0.56f, 1.0f};
+    const GLfloat sun_amb[4] = {0.50f, 0.44f, 0.52f, 1.0f};
+    glEnable(GL_LIGHT0);
+    glLightfv(GL_LIGHT0, GL_POSITION, sun_pos);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, sun_diff);
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, sun_amb);
+
     glMatrixMode(GL_PROJECTION);
     glLoadMatrixf(s_r.proj_mat.m);
     glMatrixMode(GL_MODELVIEW);
@@ -677,6 +697,14 @@ void engine_render_end_hdr_and_composite(int window_width, int window_height) {
     g_gl.glUniform1i(g_gl.glGetUniformLocation(s_r.composite_prog, "uBloom"), 1);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
+    g_gl.glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    g_gl.glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    g_gl.glBindVertexArray(0);
+    g_gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    g_gl.glUseProgram(0);
+
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
 }
@@ -684,6 +712,10 @@ void engine_render_end_hdr_and_composite(int window_width, int window_height) {
 void engine_render_bind_final_fbo(void) {
     g_gl.glBindFramebuffer(GL_FRAMEBUFFER, s_r.final_fbo);
     glViewport(0, 0, s_r.width, s_r.height);
+    g_gl.glUseProgram(0);
+    g_gl.glBindVertexArray(0);
+    g_gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    g_gl.glActiveTexture(GL_TEXTURE0);
 }
 
 void engine_render_present_final_fbo(int window_width, int window_height) {
