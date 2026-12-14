@@ -1330,6 +1330,175 @@ static void render_top_left_panel(const GameState *state) {
                          0.95f);
 }
 
+static void render_low_hp_vignette(void) {
+    if (g_hud_anim.low_hp_pulse <= 0.01f) {
+        return;
+    }
+
+    float wave = 0.55f + 0.45f * sinf(g_hud_anim.time * 5.2f);
+    float edge_a = clampf(g_hud_anim.low_hp_pulse * (0.20f + 0.22f * wave), 0.0f, 0.48f);
+    const float border_x = 120.0f;
+    const float border_y = 85.0f;
+
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    /* 上緣赤紅警示光暈 */
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a);
+    glVertex2f(0.0f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W, 0.0f);
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W, border_y);
+    glVertex2f(0.0f, border_y);
+
+    /* 下緣赤紅警示光暈 */
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(0.0f, HUD_VIRTUAL_H - border_y);
+    glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H - border_y);
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a);
+    glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H);
+    glVertex2f(0.0f, HUD_VIRTUAL_H);
+
+    /* 左緣赤紅警示光暈 */
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a * 0.85f);
+    glVertex2f(0.0f, 0.0f);
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(border_x, 0.0f);
+    glVertex2f(border_x, HUD_VIRTUAL_H);
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a * 0.85f);
+    glVertex2f(0.0f, HUD_VIRTUAL_H);
+
+    /* 右緣赤紅警示光暈 */
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W - border_x, 0.0f);
+    glColor4f(0.58f, 0.02f, 0.02f, edge_a * 0.85f);
+    glVertex2f(HUD_VIRTUAL_W, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H);
+    glColor4f(0.58f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W - border_x, HUD_VIRTUAL_H);
+    glEnd();
+}
+
+static void render_combo_panel(const GameState *state) {
+    float alpha = g_hud_anim.combo_alpha;
+    uint32_t combo = g_hud_anim.displayed_combo;
+    if (alpha <= 0.005f || combo == 0) {
+        return;
+    }
+
+    const float right_anchor = HUD_VIRTUAL_W - 64.0f;
+    const float base_center_y = 372.0f;
+    const float base_scale = 1.38f;
+    const float anim_scale = base_scale * g_hud_anim.combo_scale;
+    const float flash = g_hud_anim.combo_flash;
+
+    /* 依據連擊段數提升帝王金／赤炎金色階 */
+    float tier_glow = 0.0f;
+    float r_num = 1.0f;
+    float g_num = 0.86f;
+    float b_num = 0.30f;
+    if (combo >= 30u) {
+        float fire_wave = 0.5f + 0.5f * sinf(g_hud_anim.time * 8.0f);
+        tier_glow = 0.45f + 0.25f * fire_wave;
+        r_num = 1.0f;
+        g_num = 0.72f + 0.22f * fire_wave;
+        b_num = 0.16f + 0.20f * fire_wave;
+    } else if (combo >= 10u) {
+        tier_glow = 0.26f;
+        r_num = 1.0f;
+        g_num = 0.82f;
+        b_num = 0.22f;
+    }
+
+    /* 命中瞬間向亮金白爆閃 */
+    r_num = clampf(r_num + flash * 0.20f, 0.0f, 1.0f);
+    g_num = clampf(g_num + flash * 0.16f, 0.0f, 1.0f);
+    b_num = clampf(b_num + flash * 0.48f, 0.0f, 1.0f);
+
+    float base_num_w = measure_number_width(combo, base_scale, 0.72f);
+    float base_num_h = (float)g_hud_tex[HUD_TEX_DIGIT_0].draw_h * base_scale;
+    float scaled_num_w = measure_number_width(combo, anim_scale, 0.72f);
+    float scaled_num_h = (float)g_hud_tex[HUD_TEX_DIGIT_0].draw_h * anim_scale;
+
+    /* 1. 右側墨黑赤紅刀鋒緞帶底襯（向左漸隱） */
+    float ribbon_w = fmaxf(290.0f, base_num_w + 110.0f);
+    float ribbon_x = right_anchor - ribbon_w;
+    float ribbon_y = base_center_y - base_num_h * 0.52f;
+    float ribbon_h = base_num_h + 76.0f;
+
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    glColor4f(0.05f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(ribbon_x + 28.0f, ribbon_y);
+    glColor4f(0.10f + 0.28f * flash, 0.03f + 0.05f * flash, 0.03f, 0.78f * alpha);
+    glVertex2f(right_anchor + 24.0f, ribbon_y);
+    glColor4f(0.18f + 0.25f * flash, 0.04f, 0.03f, 0.82f * alpha);
+    glVertex2f(right_anchor + 6.0f, ribbon_y + ribbon_h);
+    glColor4f(0.05f, 0.02f, 0.02f, 0.0f);
+    glVertex2f(ribbon_x, ribbon_y + ribbon_h);
+    glEnd();
+
+    /* 上下赤金刀鋒裝飾線 */
+    draw_slanted_bar(ribbon_x + 36.0f, ribbon_y + 2.0f, ribbon_w - 18.0f, 3.0f, 0.0f,
+                     0.75f, 0.14f, 0.08f, 0.0f,
+                     1.0f, 0.82f + 0.15f * flash, 0.28f + 0.30f * flash, 0.92f * alpha);
+    draw_slanted_bar(ribbon_x + 12.0f, ribbon_y + ribbon_h - 4.0f, ribbon_w - 8.0f, 3.0f, 0.0f,
+                     0.75f, 0.14f, 0.08f, 0.0f,
+                     0.92f, 0.22f + 0.40f * flash, 0.10f, 0.92f * alpha);
+
+    /* 2. 以靜止中心點為基準進行放大跳動繪製，避免數字偏移晃動 */
+    float center_x = right_anchor - base_num_w * 0.5f;
+    float num_x = center_x - scaled_num_w * 0.5f;
+    float num_y = base_center_y - scaled_num_h * 0.5f - 8.0f;
+
+    /* 命中金光殘影／高連擊赤金光暈 */
+    float halo_a = (flash * 0.55f + tier_glow * 0.42f) * alpha;
+    if (halo_a > 0.01f) {
+        float halo_scale = anim_scale * (1.06f + 0.10f * flash);
+        float halo_w = measure_number_width(combo, halo_scale, 0.72f);
+        float halo_h = (float)g_hud_tex[HUD_TEX_DIGIT_0].draw_h * halo_scale;
+        draw_hud_number(
+            combo,
+            center_x - halo_w * 0.5f,
+            base_center_y - halo_h * 0.5f - 8.0f,
+            halo_scale,
+            0.72f,
+            1.0f, 0.52f + 0.35f * flash, 0.10f,
+            halo_a
+        );
+    }
+
+    /* 主體大型金色連擊數字 */
+    draw_hud_number(combo, num_x, num_y, anim_scale, 0.72f, r_num, g_num, b_num, alpha);
+
+    /* 3. 「連擊」書法金字標籤與剩餘連擊倒數條 */
+    float lbl_scale = 0.96f + 0.10f * flash;
+    float lbl_w = (float)g_hud_tex[HUD_TEX_COMBO_LABEL].draw_w * lbl_scale;
+    float lbl_x = right_anchor - lbl_w - 4.0f;
+    float lbl_y = base_center_y + base_num_h * 0.36f;
+
+    draw_hud_tex_scaled(HUD_TEX_COMBO_LABEL, lbl_x, lbl_y, lbl_scale,
+                        1.0f, 0.84f + 0.12f * flash, 0.34f + 0.20f * flash, alpha);
+
+    float timer_w = fmaxf(165.0f, ribbon_w * 0.62f);
+    float timer_h = 8.0f;
+    float timer_x = right_anchor - timer_w;
+    float timer_y = lbl_y + (float)g_hud_tex[HUD_TEX_COMBO_LABEL].draw_h * 0.96f + 4.0f;
+    float timer_ratio = (state->combat.combo_count > 0 && g_hud_anim.combo_timer_peak > 0.001f)
+        ? clampf(state->combat.combo_reset_timer / g_hud_anim.combo_timer_peak, 0.0f, 1.0f)
+        : 0.0f;
+
+    draw_slanted_bar(timer_x, timer_y, timer_w, timer_h, 6.0f,
+                     0.08f, 0.03f, 0.03f, 0.85f * alpha,
+                     0.04f, 0.02f, 0.02f, 0.85f * alpha);
+    if (timer_ratio > 0.005f) {
+        draw_slanted_bar(timer_x + 1.0f, timer_y + 1.0f, (timer_w - 2.0f) * timer_ratio, timer_h - 2.0f, 6.0f,
+                         0.82f, 0.16f, 0.08f, 0.95f * alpha,
+                         1.0f, 0.84f, 0.28f, 0.98f * alpha);
+    }
+    draw_slanted_outline(timer_x, timer_y, timer_w, timer_h, 6.0f, 1.2f,
+                         0.90f, 0.70f, 0.24f, 0.85f * alpha);
+}
+
 /* =========================================================================
  * 公開介面實作
  * ========================================================================= */
@@ -1514,7 +1683,9 @@ void ui_audio_render_hud(const GameState *state) {
     glPushMatrix();
     glLoadIdentity();
 
+    render_low_hp_vignette();
     render_top_left_panel(state);
+    render_combo_panel(state);
 
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
