@@ -56,8 +56,9 @@ static void update_back_tracking_camera(GameState *state, float real_dt) {
     if (state->mode == GAME_MODE_MANUAL) {
         s_plat.cam_orbit_yaw -= engine_input_get_mouse_dx() * 0.0035f;
     } else {
-        /* Smoothly trail behind Lu Bu in auto-demo mode */
-        float diff = state->player.yaw - s_plat.cam_orbit_yaw;
+        /* Smoothly trail behind Lu Bu in auto-demo mode (combat_vfx yaw=0 faces +Z, model yaw=0 faces -Z) */
+        float target_cam_yaw = state->player.yaw + ENGINE_PI;
+        float diff = target_cam_yaw - s_plat.cam_orbit_yaw;
         while (diff > ENGINE_PI) diff -= 2.0f * ENGINE_PI;
         while (diff < -ENGINE_PI) diff += 2.0f * ENGINE_PI;
         s_plat.cam_orbit_yaw += diff * engine_clampf(real_dt * 3.0f, 0.0f, 1.0f);
@@ -89,32 +90,6 @@ static void update_back_tracking_camera(GameState *state, float real_dt) {
         };
         cam->position = vec3_add(cam->position, shake);
         cam->target = vec3_add(cam->target, vec3_scale(shake, 0.4f));
-        cam->shake_intensity *= expf(-real_dt * 9.0f);
-        if (cam->shake_intensity < 0.002f) cam->shake_intensity = 0.0f;
-    }
-
-    cam->zoom_offset *= expf(-real_dt * 4.5f);
-}
-
-static void handle_baseline_manual_motion(GameState *state, float sim_dt) {
-    if (state->mode != GAME_MODE_MANUAL) return;
-
-    float mx = engine_input_get_move_x();
-    float mz = engine_input_get_move_z();
-    if (fabsf(mx) > 0.01f || fabsf(mz) > 0.01f) {
-        float cy = cosf(s_plat.cam_orbit_yaw);
-        float sy = sinf(s_plat.cam_orbit_yaw);
-        Vec3 forward = {-sy, 0.0f, -cy};
-        Vec3 right = {cy, 0.0f, -sy};
-        Vec3 move_dir = vec3_normalize(vec3_add(vec3_scale(right, mx), vec3_scale(forward, -mz)));
-        float speed = 9.0f;
-        state->player.position = vec3_add(state->player.position, vec3_scale(move_dir, speed * sim_dt));
-        state->player.yaw = atan2f(-move_dir.x, -move_dir.z);
-        if (state->player.action == PLAYER_IDLE) {
-            state->player.action = PLAYER_RUN;
-        }
-    } else if (state->player.action == PLAYER_RUN) {
-        state->player.action = PLAYER_IDLE;
     }
 }
 
@@ -202,10 +177,10 @@ void engine_run(GameState *state) {
             float sim_dt = fixed_dt * scale;
             state->elapsed_time += fixed_dt;
 
-            handle_baseline_manual_motion(state, sim_dt);
             scene_fortress_update(sim_dt);
             character_lubu_update(&state->player, sim_dt);
-            combat_update(state, sim_dt);
+            /* combat_update applies time_scale internally while keeping hitstop/cinematics on real dt */
+            combat_update(state, fixed_dt);
 
             /* Camera & HUD stay responsive at real-time dt during slow motion */
             update_back_tracking_camera(state, fixed_dt);
@@ -217,16 +192,18 @@ void engine_run(GameState *state) {
         engine_render_reset_draw_counter();
         engine_render_begin_frame(&state->camera, state->player.position, state->elapsed_time);
 
-        /* Pass 1: Shadow Map (for instanced shaders) */
+        /* Pass 1: Shadow Map (reserved for instanced shader geometry) */
         engine_render_begin_shadow_pass();
-        combat_render_enemies_and_vfx(state);
 
-        /* Pass 2: HDR Scene + Fixed-Pipeline Character/Fortress + Instanced Combat */
+        /* Pass 2: HDR Scene + Fixed-Pipeline Character/Fortress/Combat */
         engine_render_begin_hdr_pass();
         engine_render_sync_fixed_pipeline();
         scene_fortress_render(&state->camera);
-        character_lubu_render(&state->player);
-        engine_render_bind_lit_program();
+
+        PlayerState render_player = state->player;
+        render_player.yaw += ENGINE_PI;
+        character_lubu_render(&render_player);
+
         combat_render_enemies_and_vfx(state);
 
         /* Pass 3: Bloom + ACES Composite -> 1920x1080 Final FBO */
