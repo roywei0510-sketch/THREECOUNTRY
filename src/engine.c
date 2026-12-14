@@ -168,6 +168,16 @@ void engine_run(GameState *state) {
                 engine_video_start("ChixiaPass_demo.mp4", GAME_TARGET_WIDTH, GAME_TARGET_HEIGHT, GAME_TARGET_FPS);
             }
         }
+        if ((state->player.hp <= 0.0f || state->combat.kill_count >= 150u) &&
+            engine_input_was_restart_pressed()) {
+            state->elapsed_time = 0.0f;
+            state->combat.time_scale = 1.0f;
+            s_plat.cam_orbit_yaw = 0.0f;
+            state->camera.position = (Vec3){0.0f, 3.1f, 7.5f};
+            state->camera.target = (Vec3){0.0f, 1.45f, 0.0f};
+            character_lubu_init(&state->player);
+            combat_init(state);
+        }
 
         QueryPerformanceCounter(&cur_cnt);
         double frame_sec = (double)(cur_cnt.QuadPart - prev_cnt.QuadPart) / (double)freq.QuadPart;

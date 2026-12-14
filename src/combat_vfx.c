@@ -17,6 +17,7 @@
 
 /* Battlefield & crowd configuration */
 #define ARENA_HALF_EXTENT 42.0f
+#define STAGE_CLEAR_KILL_GOAL 150u
 #define TARGET_ENEMY_COUNT 168
 #define MIN_ENEMY_COUNT 140
 #define ENEMY_MAX_HP 100.0f
@@ -129,6 +130,7 @@ typedef struct {
     bool attack_queued;
     bool swing_hit_applied;
     bool ult_detonated;
+    bool outcome_announced;
     float action_elapsed;
     float combo_window_timer;
     float auto_ult_cooldown;
@@ -502,7 +504,7 @@ static void apply_enemy_hit(GameState *state, int idx, float damage,
     if (e->hp <= 0.0f && !aux->kill_counted) {
         aux->kill_counted = true;
         state->combat.kill_count += 1u;
-        state->player.hp = clampf(state->player.hp + 4.0f, 0.0f, state->player.max_hp);
+        state->player.hp = clampf(state->player.hp + 1.0f, 0.0f, state->player.max_hp);
     }
 
     Vec3 hit_pos = {e->position.x, e->position.y + 1.15f, e->position.z};
@@ -636,13 +638,18 @@ static void update_enemies(GameState *state, float dt) {
                     e->yaw = turn_towards(e->yaw, face_yaw, dt * 8.5f);
                 }
 
-                /* Minor pressure poke when close (never kills player in demo) */
+                /* Enemy melee damage when close (no HP lock; player can die at 0 HP) */
                 if (aux->attack_cooldown > 0.0f) {
                     aux->attack_cooldown -= dt;
                 } else if (dist_p < 2.2f && state->player.action != PLAYER_ULTIMATE_INFERNO) {
-                    aux->attack_cooldown = rng_range(1.6f, 2.8f);
-                    if (state->player.hp > state->player.max_hp * 0.25f) {
-                        state->player.hp -= 2.0f;
+                    aux->attack_cooldown = rng_range(1.1f, 2.0f);
+                    if (state->player.hp > 0.0f) {
+                        state->player.hp = clampf(state->player.hp - 8.0f, 0.0f, state->player.max_hp);
+                        state->camera.shake_intensity = clampf(state->camera.shake_intensity + 0.14f, 0.0f, 1.5f);
+                        if (g_ctx.hit_sfx_cooldown <= 0.0f) {
+                            ui_audio_play_sfx(SFX_HIT);
+                            g_ctx.hit_sfx_cooldown = 0.12f;
+                        }
                     }
                 }
                 break;
@@ -1833,6 +1840,31 @@ void combat_update(GameState *state, float dt) {
             state->combat.combo_reset_timer = 0.0f;
             state->combat.combo_count = 0u;
         }
+    }
+
+    /* Handle Victory (Stage Clear) or Defeat (Lu Bu Killed) dramatic slow-mo freeze */
+    bool defeated = (state->player.hp <= 0.0f);
+    bool victorious = (!defeated && state->combat.kill_count >= STAGE_CLEAR_KILL_GOAL);
+    if (defeated || victorious) {
+        if (!g_ctx.outcome_announced) {
+            g_ctx.outcome_announced = true;
+            state->player.velocity = (Vec3){0.0f, 0.0f, 0.0f};
+            state->player.action = PLAYER_IDLE;
+            state->player.action_timer = 0.0f;
+            if (defeated) {
+                ui_audio_play_sfx(SFX_BODY_FALL);
+                ui_audio_play_sfx(SFX_WAR_DRUM);
+                state->camera.shake_intensity = 0.85f;
+            } else {
+                ui_audio_play_sfx(SFX_EXPLOSION);
+                ui_audio_play_sfx(SFX_WAR_DRUM);
+            }
+        }
+        float target_scale = defeated ? 0.12f : 0.22f;
+        state->combat.time_scale = lerpf(state->combat.time_scale, target_scale, clampf(raw_dt * 5.0f, 0.0f, 1.0f));
+        state->camera.zoom_offset = lerpf(state->camera.zoom_offset, defeated ? 1.8f : 1.2f, clampf(raw_dt * 3.0f, 0.0f, 1.0f));
+        update_vfx(raw_dt * 0.25f);
+        return;
     }
 
     /* Hitstop freezes/heavily slows combat motion while keeping VFX crisp */

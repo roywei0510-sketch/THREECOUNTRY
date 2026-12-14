@@ -213,6 +213,37 @@ static void test_fortress_wall_collision_bounds(void) {
     printf("[PASS] test_fortress_wall_collision_bounds\n");
 }
 
+static void test_hp_no_lock_and_victory_defeat_states(void) {
+    GameState state;
+    init_headless_game(&state, GAME_MODE_MANUAL);
+    const float fixed_dt = 1.0f / (float)GAME_TARGET_FPS;
+
+    /* 1. Verify 25% HP-lock cheat is removed: player HP drops to 0 when surrounded */
+    state.player.hp = 40.0f;
+    for (int i = 0; i < 20; ++i) {
+        state.enemies[i].state = ENEMY_ALIVE;
+        state.enemies[i].position = (Vec3){0.8f * cosf((float)i), 0.0f, 0.8f * sinf((float)i)};
+    }
+    for (int f = 0; f < 300 && state.player.hp > 0.0f; ++f) {
+        step_simulation(&state, fixed_dt);
+        assert_state_sane(&state);
+    }
+    assert(state.player.hp <= 0.0f);
+
+    /* 2. Verify Victory slow-mo state when kill_count reaches stage clear goal */
+    character_lubu_init(&state.player);
+    combat_init(&state);
+    state.combat.kill_count = 150u;
+    for (int f = 0; f < 60; ++f) {
+        step_simulation(&state, fixed_dt);
+        assert_state_sane(&state);
+    }
+    assert(state.combat.time_scale < 0.8f);
+
+    shutdown_headless_game();
+    printf("[PASS] test_hp_no_lock_and_victory_defeat_states\n");
+}
+
 static void test_single_exe_artifact_present(void) {
     DWORD attr = GetFileAttributesA("build\\ChixiaPass.exe");
     assert(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
@@ -224,6 +255,7 @@ int main(void) {
     test_manual_combo_and_knockback_transitions();
     test_auto_demo_inferno_and_60fps_perf();
     test_fortress_wall_collision_bounds();
+    test_hp_no_lock_and_victory_defeat_states();
     test_single_exe_artifact_present();
     printf("[ALL SMOKE TESTS PASSED]\n");
     return 0;

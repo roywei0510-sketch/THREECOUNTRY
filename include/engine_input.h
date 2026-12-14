@@ -22,6 +22,7 @@ bool engine_input_was_rmb_pressed(void);
 bool engine_input_was_dodge_pressed(void);
 bool engine_input_was_toggle_mode_pressed(void);
 bool engine_input_was_toggle_record_pressed(void);
+bool engine_input_was_restart_pressed(void);
 bool engine_input_was_quit_pressed(void);
 
 #endif /* ENGINE_INPUT_H */

@@ -133,6 +133,10 @@ bool engine_input_was_toggle_record_pressed(void) {
     return s_in.keys[VK_F9] && !s_in.prev_keys[VK_F9];
 }
 
+bool engine_input_was_restart_pressed(void) {
+    return s_in.keys['R'] && !s_in.prev_keys['R'];
+}
+
 bool engine_input_was_quit_pressed(void) {
     return s_in.keys[VK_ESCAPE] && !s_in.prev_keys[VK_ESCAPE];
 }
