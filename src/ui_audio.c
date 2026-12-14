@@ -342,15 +342,278 @@ static void init_sfx_bank(void) {
 }
 
 /* =========================================================================
- * 公開介面（後續提交將接續實作混音播放、GDI 貼圖與 HUD 渲染）
+ * WinMM waveOut 多聲道即時混音播放系統（支援 16 聲道同時發聲、不卡頓）
+ * ========================================================================= */
+
+#define AUDIO_CHANNELS      2
+#define AUDIO_BLOCK_FRAMES  512
+#define AUDIO_NUM_BUFFERS   4
+#define AUDIO_MAX_VOICES    16
+
+typedef struct {
+    bool active;
+    SoundEffectId sfx;
+    float pos;
+    float pitch;
+    float gain_l;
+    float gain_r;
+    uint32_t age;
+} AudioVoice;
+
+typedef struct {
+    bool lock_ready;
+    bool device_open;
+    volatile LONG running;
+    HWAVEOUT wave_out;
+    HANDLE wake_event;
+    HANDLE thread;
+    CRITICAL_SECTION lock;
+    WAVEHDR headers[AUDIO_NUM_BUFFERS];
+    int16_t buffers[AUDIO_NUM_BUFFERS][AUDIO_BLOCK_FRAMES * AUDIO_CHANNELS];
+    AudioVoice voices[AUDIO_MAX_VOICES];
+    uint32_t voice_seq;
+    uint32_t rng;
+} AudioMixer;
+
+static AudioMixer g_mixer;
+
+static void mix_audio_block(AudioMixer *m, int16_t *out_stereo, uint32_t frames) {
+    float accum_l[AUDIO_BLOCK_FRAMES];
+    float accum_r[AUDIO_BLOCK_FRAMES];
+
+    memset(accum_l, 0, sizeof(accum_l));
+    memset(accum_r, 0, sizeof(accum_r));
+
+    EnterCriticalSection(&m->lock);
+    for (int v = 0; v < AUDIO_MAX_VOICES; ++v) {
+        AudioVoice *voice = &m->voices[v];
+        if (!voice->active) {
+            continue;
+        }
+
+        const SfxBuffer *buf = &g_sfx_bank[voice->sfx];
+        if (!buf->samples || buf->length < 2) {
+            voice->active = false;
+            continue;
+        }
+
+        const float max_pos = (float)(buf->length - 1);
+        float pos = voice->pos;
+        const float step = voice->pitch;
+        const float gl = voice->gain_l;
+        const float gr = voice->gain_r;
+
+        for (uint32_t i = 0; i < frames; ++i) {
+            if (pos >= max_pos) {
+                voice->active = false;
+                break;
+            }
+            uint32_t idx = (uint32_t)pos;
+            float frac = pos - (float)idx;
+            float s0 = (float)buf->samples[idx] * (1.0f / 32768.0f);
+            float s1 = (float)buf->samples[idx + 1] * (1.0f / 32768.0f);
+            float sample = s0 + (s1 - s0) * frac;
+
+            accum_l[i] += sample * gl;
+            accum_r[i] += sample * gr;
+            pos += step;
+        }
+
+        if (voice->active) {
+            voice->pos = pos;
+        }
+    }
+    LeaveCriticalSection(&m->lock);
+
+    for (uint32_t i = 0; i < frames; ++i) {
+        out_stereo[i * 2]     = float_to_pcm16(soft_clip(accum_l[i] * 0.85f));
+        out_stereo[i * 2 + 1] = float_to_pcm16(soft_clip(accum_r[i] * 0.85f));
+    }
+}
+
+static DWORD WINAPI audio_mixer_thread(LPVOID param) {
+    AudioMixer *m = (AudioMixer *)param;
+
+    while (InterlockedCompareExchange(&m->running, 1, 1) != 0) {
+        WaitForSingleObject(m->wake_event, 20);
+        if (InterlockedCompareExchange(&m->running, 1, 1) == 0) {
+            break;
+        }
+
+        for (int i = 0; i < AUDIO_NUM_BUFFERS; ++i) {
+            if ((m->headers[i].dwFlags & WHDR_DONE) != 0) {
+                mix_audio_block(m, m->buffers[i], AUDIO_BLOCK_FRAMES);
+                m->headers[i].dwFlags &= ~(DWORD)WHDR_DONE;
+                waveOutWrite(m->wave_out, &m->headers[i], sizeof(WAVEHDR));
+            }
+        }
+    }
+
+    return 0;
+}
+
+static void init_audio_mixer(void) {
+    if (g_mixer.device_open) {
+        return;
+    }
+
+    memset(&g_mixer, 0, sizeof(g_mixer));
+    g_mixer.rng = 0xC0FFEE42u;
+    InitializeCriticalSection(&g_mixer.lock);
+    g_mixer.lock_ready = true;
+
+    g_mixer.wake_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_mixer.wake_event) {
+        return;
+    }
+
+    WAVEFORMATEX wfx;
+    memset(&wfx, 0, sizeof(wfx));
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = AUDIO_CHANNELS;
+    wfx.nSamplesPerSec = AUDIO_SAMPLE_RATE;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = (WORD)(wfx.nChannels * (wfx.wBitsPerSample / 8));
+    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+
+    MMRESULT res = waveOutOpen(
+        &g_mixer.wave_out,
+        WAVE_MAPPER,
+        &wfx,
+        (DWORD_PTR)g_mixer.wake_event,
+        0,
+        CALLBACK_EVENT
+    );
+    if (res != MMSYSERR_NOERROR) {
+        CloseHandle(g_mixer.wake_event);
+        g_mixer.wake_event = NULL;
+        return;
+    }
+
+    g_mixer.device_open = true;
+    InterlockedExchange(&g_mixer.running, 1);
+
+    for (int i = 0; i < AUDIO_NUM_BUFFERS; ++i) {
+        WAVEHDR *hdr = &g_mixer.headers[i];
+        memset(hdr, 0, sizeof(*hdr));
+        hdr->lpData = (LPSTR)g_mixer.buffers[i];
+        hdr->dwBufferLength = (DWORD)sizeof(g_mixer.buffers[i]);
+        if (waveOutPrepareHeader(g_mixer.wave_out, hdr, sizeof(WAVEHDR)) == MMSYSERR_NOERROR) {
+            waveOutWrite(g_mixer.wave_out, hdr, sizeof(WAVEHDR));
+        }
+    }
+
+    g_mixer.thread = CreateThread(NULL, 0, audio_mixer_thread, &g_mixer, 0, NULL);
+    if (!g_mixer.thread) {
+        InterlockedExchange(&g_mixer.running, 0);
+        waveOutReset(g_mixer.wave_out);
+        for (int i = 0; i < AUDIO_NUM_BUFFERS; ++i) {
+            if ((g_mixer.headers[i].dwFlags & WHDR_PREPARED) != 0) {
+                waveOutUnprepareHeader(g_mixer.wave_out, &g_mixer.headers[i], sizeof(WAVEHDR));
+            }
+        }
+        waveOutClose(g_mixer.wave_out);
+        g_mixer.wave_out = NULL;
+        g_mixer.device_open = false;
+        CloseHandle(g_mixer.wake_event);
+        g_mixer.wake_event = NULL;
+    }
+}
+
+static void shutdown_audio_mixer(void) {
+    if (g_mixer.device_open) {
+        InterlockedExchange(&g_mixer.running, 0);
+        if (g_mixer.wake_event) {
+            SetEvent(g_mixer.wake_event);
+        }
+        if (g_mixer.thread) {
+            WaitForSingleObject(g_mixer.thread, 1000);
+            CloseHandle(g_mixer.thread);
+            g_mixer.thread = NULL;
+        }
+
+        waveOutReset(g_mixer.wave_out);
+        for (int i = 0; i < AUDIO_NUM_BUFFERS; ++i) {
+            if ((g_mixer.headers[i].dwFlags & WHDR_PREPARED) != 0) {
+                waveOutUnprepareHeader(g_mixer.wave_out, &g_mixer.headers[i], sizeof(WAVEHDR));
+            }
+        }
+        waveOutClose(g_mixer.wave_out);
+        g_mixer.wave_out = NULL;
+        g_mixer.device_open = false;
+    }
+
+    if (g_mixer.wake_event) {
+        CloseHandle(g_mixer.wake_event);
+        g_mixer.wake_event = NULL;
+    }
+    if (g_mixer.lock_ready) {
+        DeleteCriticalSection(&g_mixer.lock);
+        g_mixer.lock_ready = false;
+    }
+}
+
+/* =========================================================================
+ * 公開介面（後續提交將接續實作 GDI 貼圖與 HUD 渲染）
  * ========================================================================= */
 
 void ui_audio_init(void) {
     init_sfx_bank();
+    init_audio_mixer();
 }
 
 void ui_audio_play_sfx(SoundEffectId sfx) {
-    (void)sfx;
+    if ((int)sfx < 0 || (int)sfx >= SFX_COUNT) {
+        return;
+    }
+    if (!g_sfx_synthesized) {
+        init_sfx_bank();
+    }
+    if (!g_mixer.device_open || !g_mixer.lock_ready) {
+        return;
+    }
+
+    EnterCriticalSection(&g_mixer.lock);
+
+    int slot = -1;
+    uint32_t oldest_age = 0xFFFFFFFFu;
+    int oldest_slot = 0;
+
+    for (int i = 0; i < AUDIO_MAX_VOICES; ++i) {
+        if (!g_mixer.voices[i].active) {
+            slot = i;
+            break;
+        }
+        if (g_mixer.voices[i].age < oldest_age) {
+            oldest_age = g_mixer.voices[i].age;
+            oldest_slot = i;
+        }
+    }
+    if (slot < 0) {
+        slot = oldest_slot;
+    }
+
+    /* 細微音高與立體聲偏擺變化，避免連續揮擊聽起來生硬重複 */
+    float pitch_jitter = (sfx == SFX_WAR_DRUM || sfx == SFX_EXPLOSION) ? 0.03f : 0.07f;
+    float pan = (sfx == SFX_WAR_DRUM || sfx == SFX_EXPLOSION)
+        ? 0.0f
+        : rng_next_signed(&g_mixer.rng) * 0.25f;
+    float gain = g_sfx_bank[sfx].default_gain;
+
+    AudioVoice *v = &g_mixer.voices[slot];
+    v->active = true;
+    v->sfx = sfx;
+    v->pos = 0.0f;
+    v->pitch = 1.0f + rng_next_signed(&g_mixer.rng) * pitch_jitter;
+    v->gain_l = gain * (1.0f - fmaxf(0.0f, pan));
+    v->gain_r = gain * (1.0f + fminf(0.0f, pan));
+    v->age = ++g_mixer.voice_seq;
+
+    LeaveCriticalSection(&g_mixer.lock);
+
+    if (g_mixer.wake_event) {
+        SetEvent(g_mixer.wake_event);
+    }
 }
 
 void ui_audio_update(const GameState *state, float dt) {
@@ -363,4 +626,5 @@ void ui_audio_render_hud(const GameState *state) {
 }
 
 void ui_audio_shutdown(void) {
+    shutdown_audio_mixer();
 }
