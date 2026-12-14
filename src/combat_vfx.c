@@ -1313,6 +1313,237 @@ static void update_vfx(float dt) {
     }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Batched Geometry Builders for OpenGL Rendering                             */
+/* -------------------------------------------------------------------------- */
+
+static Vec3 transform_enemy_point(const EnemyState *e, float lx, float ly, float lz) {
+    /* Apply tumble rotation (X, Z) then yaw (Y), then translate */
+    float cx = cosf(e->rotation.x);
+    float sx = sinf(e->rotation.x);
+    float y1 = ly * cx - lz * sx;
+    float z1 = ly * sx + lz * cx;
+    float x1 = lx;
+
+    float cz = cosf(e->rotation.z);
+    float sz = sinf(e->rotation.z);
+    float x2 = x1 * cz - y1 * sz;
+    float y2 = x1 * sz + y1 * cz;
+    float z2 = z1;
+
+    float total_yaw = e->yaw + e->rotation.y;
+    float cy = cosf(total_yaw);
+    float sy = sinf(total_yaw);
+
+    Vec3 out;
+    out.x = e->position.x + (x2 * cy + z2 * sy);
+    out.y = e->position.y + y2;
+    out.z = e->position.z + (-x2 * sy + z2 * cy);
+    return out;
+}
+
+static Vec3 transform_enemy_normal(const EnemyState *e, float nx, float ny, float nz) {
+    float cx = cosf(e->rotation.x);
+    float sx = sinf(e->rotation.x);
+    float y1 = ny * cx - nz * sx;
+    float z1 = ny * sx + nz * cx;
+    float x1 = nx;
+
+    float cz = cosf(e->rotation.z);
+    float sz = sinf(e->rotation.z);
+    float x2 = x1 * cz - y1 * sz;
+    float y2 = x1 * sz + y1 * cz;
+    float z2 = z1;
+
+    float total_yaw = e->yaw + e->rotation.y;
+    float cy = cosf(total_yaw);
+    float sy = sinf(total_yaw);
+
+    Vec3 out;
+    out.x = x2 * cy + z2 * sy;
+    out.y = y2;
+    out.z = -x2 * sy + z2 * cy;
+    return out;
+}
+
+static void push_lit_tri(int *count, int max_verts,
+                         Vec3 a, Vec3 b, Vec3 c, Vec3 n,
+                         float r, float g, float bl, float al) {
+    if (*count + 3 > max_verts) return;
+    LitBatchVertex *v = &g_ctx.enemy_verts[*count];
+    v[0] = (LitBatchVertex){a.x, a.y, a.z, n.x, n.y, n.z, r, g, bl, al};
+    v[1] = (LitBatchVertex){b.x, b.y, b.z, n.x, n.y, n.z, r, g, bl, al};
+    v[2] = (LitBatchVertex){c.x, c.y, c.z, n.x, n.y, n.z, r, g, bl, al};
+    *count += 3;
+}
+
+static void push_enemy_box(int *count, const EnemyState *e,
+                           float x0, float y0, float z0,
+                           float x1, float y1, float z1,
+                           float r, float g, float b, float a) {
+    Vec3 p000 = transform_enemy_point(e, x0, y0, z0);
+    Vec3 p100 = transform_enemy_point(e, x1, y0, z0);
+    Vec3 p110 = transform_enemy_point(e, x1, y1, z0);
+    Vec3 p010 = transform_enemy_point(e, x0, y1, z0);
+    Vec3 p001 = transform_enemy_point(e, x0, y0, z1);
+    Vec3 p101 = transform_enemy_point(e, x1, y0, z1);
+    Vec3 p111 = transform_enemy_point(e, x1, y1, z1);
+    Vec3 p011 = transform_enemy_point(e, x0, y1, z1);
+
+    Vec3 nf = transform_enemy_normal(e, 0.0f, 0.0f, 1.0f);
+    Vec3 nb = transform_enemy_normal(e, 0.0f, 0.0f, -1.0f);
+    Vec3 nl = transform_enemy_normal(e, -1.0f, 0.0f, 0.0f);
+    Vec3 nr = transform_enemy_normal(e, 1.0f, 0.0f, 0.0f);
+    Vec3 nu = transform_enemy_normal(e, 0.0f, 1.0f, 0.0f);
+    Vec3 nd = transform_enemy_normal(e, 0.0f, -1.0f, 0.0f);
+
+    /* Front (+Z) */
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p001, p101, p111, nf, r, g, b, a);
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p001, p111, p011, nf, r, g, b, a);
+    /* Back (-Z) */
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p100, p000, p010, nb, r, g, b, a);
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p100, p010, p110, nb, r, g, b, a);
+    /* Left (-X) */
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p000, p001, p011, nl, r, g, b, a);
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p000, p011, p010, nl, r, g, b, a);
+    /* Right (+X) */
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p101, p100, p110, nr, r, g, b, a);
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p101, p110, p111, nr, r, g, b, a);
+    /* Top (+Y) */
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p011, p111, p110, nu, r * 1.1f, g * 1.1f, b * 1.1f, a);
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p011, p110, p010, nu, r * 1.1f, g * 1.1f, b * 1.1f, a);
+    /* Bottom (-Y) */
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p000, p100, p101, nd, r * 0.7f, g * 0.7f, b * 0.7f, a);
+    push_lit_tri(count, MAX_ENEMY_BATCH_VERTS, p000, p101, p001, nd, r * 0.7f, g * 0.7f, b * 0.7f, a);
+}
+
+static void push_vfx_tri(int *count, int max_verts,
+                         Vec3 a, float ar, float ag, float ab, float aa,
+                         Vec3 b, float br, float bg, float bb, float ba,
+                         Vec3 c, float cr, float cg, float cb, float ca) {
+    if (*count + 3 > max_verts) return;
+    VfxBatchVertex *v = &g_ctx.vfx_verts[*count];
+    v[0] = (VfxBatchVertex){a.x, a.y, a.z, ar, ag, ab, aa};
+    v[1] = (VfxBatchVertex){b.x, b.y, b.z, br, bg, bb, ba};
+    v[2] = (VfxBatchVertex){c.x, c.y, c.z, cr, cg, cb, ca};
+    *count += 3;
+}
+
+static void render_batched_enemies_and_shadows(const GameState *state) {
+    int enemy_vert_count = 0;
+    int shadow_vert_count = 0;
+
+    for (int i = 0; i < MAX_ENEMIES; ++i) {
+        const EnemyState *e = &state->enemies[i];
+        if (e->state == ENEMY_INACTIVE) continue;
+
+        const EnemyAux *aux = &g_ctx.enemy_aux[i];
+        float alpha = 1.0f;
+        if (e->state == ENEMY_DEAD) {
+            alpha = clampf(e->state_timer / 1.4f, 0.0f, 1.0f);
+        }
+
+        /* Subtle marching bob for alive soldiers */
+        float bob = (e->state == ENEMY_ALIVE) ? fabsf(sinf(aux->anim_phase)) * 0.09f : 0.0f;
+        float flash = clampf(aux->hit_flash / 0.22f, 0.0f, 1.0f);
+
+        /* Armored torso (iron-bronze & crimson tunic) */
+        float tr = lerpf(0.42f, 1.0f, flash);
+        float tg = lerpf(0.14f, 0.85f, flash);
+        float tb = lerpf(0.12f, 0.45f, flash);
+        push_enemy_box(&enemy_vert_count, e,
+                       -0.28f, 0.62f + bob, -0.18f,
+                        0.28f, 1.42f + bob,  0.18f,
+                       tr, tg, tb, alpha);
+
+        /* Legs / dark iron greaves */
+        float lr = lerpf(0.20f, 0.95f, flash);
+        float lg = lerpf(0.19f, 0.78f, flash);
+        float lb = lerpf(0.22f, 0.40f, flash);
+        push_enemy_box(&enemy_vert_count, e,
+                       -0.22f, 0.00f, -0.14f,
+                        0.22f, 0.64f + bob, 0.14f,
+                       lr, lg, lb, alpha);
+
+        /* Helmet (burnished steel with bronze trim) */
+        float hr = lerpf(0.32f, 1.0f, flash);
+        float hg = lerpf(0.30f, 0.90f, flash);
+        float hb = lerpf(0.28f, 0.55f, flash);
+        push_enemy_box(&enemy_vert_count, e,
+                       -0.20f, 1.44f + bob, -0.20f,
+                        0.20f, 1.80f + bob,  0.20f,
+                       hr, hg, hb, alpha);
+
+        /* Spear shaft + bronze tip (only 6 tris = 18 verts using a slim box for batching) */
+        if (enemy_vert_count + 24 <= MAX_ENEMY_BATCH_VERTS) {
+            Vec3 s0 = transform_enemy_point(e, 0.34f, 0.45f + bob, -0.45f);
+            Vec3 s1 = transform_enemy_point(e, 0.40f, 0.45f + bob, -0.45f);
+            Vec3 s2 = transform_enemy_point(e, 0.40f, 1.65f + bob,  1.25f);
+            Vec3 s3 = transform_enemy_point(e, 0.34f, 1.65f + bob,  1.25f);
+            Vec3 sn = transform_enemy_normal(e, 0.0f, 1.0f, 0.0f);
+            push_lit_tri(&enemy_vert_count, MAX_ENEMY_BATCH_VERTS, s0, s1, s2, sn, 0.52f, 0.36f, 0.22f, alpha);
+            push_lit_tri(&enemy_vert_count, MAX_ENEMY_BATCH_VERTS, s0, s2, s3, sn, 0.52f, 0.36f, 0.22f, alpha);
+
+            Vec3 t0 = transform_enemy_point(e, 0.32f, 1.62f + bob, 1.22f);
+            Vec3 t1 = transform_enemy_point(e, 0.42f, 1.62f + bob, 1.22f);
+            Vec3 t2 = transform_enemy_point(e, 0.37f, 1.88f + bob, 1.68f);
+            push_lit_tri(&enemy_vert_count, MAX_ENEMY_BATCH_VERTS, t0, t1, t2, sn, 0.85f, 0.85f, 0.90f, alpha);
+        }
+
+        /* Ground contact shadow disc */
+        if (shadow_vert_count + SHADOW_SEGMENTS * 3 <= MAX_SHADOW_BATCH_VERTS) {
+            float shadow_scale = clampf(1.0f - e->position.y * 0.07f, 0.35f, 1.0f);
+            float rad = 0.52f * shadow_scale;
+            float sa = 0.38f * shadow_scale * alpha;
+            Vec3 c = {e->position.x, 0.03f, e->position.z};
+            for (int seg = 0; seg < SHADOW_SEGMENTS; ++seg) {
+                float a0 = (COMBAT_TWO_PI * (float)seg) / (float)SHADOW_SEGMENTS;
+                float a1 = (COMBAT_TWO_PI * (float)(seg + 1)) / (float)SHADOW_SEGMENTS;
+                VfxBatchVertex *sv = &g_ctx.shadow_verts[shadow_vert_count];
+                sv[0] = (VfxBatchVertex){c.x, c.y, c.z, 0.04f, 0.02f, 0.02f, sa};
+                sv[1] = (VfxBatchVertex){c.x + cosf(a0) * rad, c.y, c.z + sinf(a0) * rad, 0.04f, 0.02f, 0.02f, 0.0f};
+                sv[2] = (VfxBatchVertex){c.x + cosf(a1) * rad, c.y, c.z + sinf(a1) * rad, 0.04f, 0.02f, 0.02f, 0.0f};
+                shadow_vert_count += 3;
+            }
+        }
+    }
+
+    /* Draw ground shadows in 1 batched call */
+    if (shadow_vert_count > 0) {
+        glDisable(GL_LIGHTING);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(VfxBatchVertex), &g_ctx.shadow_verts[0].x);
+        glColorPointer(4, GL_FLOAT, (GLsizei)sizeof(VfxBatchVertex), &g_ctx.shadow_verts[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, shadow_vert_count);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDepthMask(GL_TRUE);
+    }
+
+    /* Draw all 100-200 enemy soldiers in 1 batched call */
+    if (enemy_vert_count > 0) {
+        glEnable(GL_COLOR_MATERIAL);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_NORMAL_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(LitBatchVertex), &g_ctx.enemy_verts[0].x);
+        glNormalPointer(GL_FLOAT, (GLsizei)sizeof(LitBatchVertex), &g_ctx.enemy_verts[0].nx);
+        glColorPointer(4, GL_FLOAT, (GLsizei)sizeof(LitBatchVertex), &g_ctx.enemy_verts[0].r);
+        glDrawArrays(GL_TRIANGLES, 0, enemy_vert_count);
+        glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_NORMAL_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+    }
+}
+
 
 void combat_init(GameState *state) { (void)state; }
 void combat_update(GameState *state, float dt) { (void)state; (void)dt; }
