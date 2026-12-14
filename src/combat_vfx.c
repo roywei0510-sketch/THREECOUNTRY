@@ -965,6 +965,9 @@ static void update_enemies(GameState *state, float dt) {
 
 static void start_melee_attack(GameState *state, int combo_step) {
     PlayerState *p = &state->player;
+    /* 起手即震動，保留較強的既有震幅；命中時再疊加打擊回饋。 */
+    float swing_shake = combo_step == 1 ? 0.18f : (combo_step == 2 ? 0.24f : 0.33f);
+    state->camera.shake_intensity = fmaxf(state->camera.shake_intensity, swing_shake);
     p->combo_step = combo_step;
     p->action_timer = 0.0f;
     g_ctx.action_elapsed = 0.0f;
