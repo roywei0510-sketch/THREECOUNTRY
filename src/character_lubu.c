@@ -13,7 +13,64 @@ typedef struct {
 static float wind_time;
 static bool shadow_pass;
 static const unsigned int iron = 0x242437, gold = 0xf4b442, trim = 0xa86222;
-static const unsigned int silk = 0xb30e24;
+static const unsigned int silk = 0xb30e24, steel = 0xd1e0ea;
+
+static Pose tween(Pose a, Pose b, float t) {
+    t = t*t*(3-2*t);
+#define MIX(f) a.f += (b.f-a.f)*t
+    MIX(height); MIX(lean); MIX(twist); MIX(arm); MIX(elbow);
+    MIX(swing); MIX(tilt); MIX(stride); MIX(knee); MIX(flare);
+#undef MIX
+    return a;
+}
+
+static Pose sample_pose(const PlayerState *p) {
+    static const Pose rest = {0, 2, -8, 12, 28, -14, -25, 6, 10, 0};
+    static const Pose run[] = {
+        {-.05f,16,-16,-24,55,-12,-58, 42,18,1},
+        { .04f,12,  0,  8,52,  0,-50,  0,48,1},
+        {-.05f,16, 16, 40,42, 12,-45,-42,70,1},
+        { .04f,12,  0,  8,52,  0,-50,  0,12,1},
+        {-.05f,16,-16,-24,55,-12,-58, 42,18,1}
+    };
+    /* Wind-up, contact, follow-through. Endpoints share the neutral stance. */
+    static const struct { float seconds; Pose keys[3]; } attacks[] = {
+        {.46f, {{-.09f, 6,-55,-34,55,-44,-65,22,29,.5f},
+                {-.04f,18, 16, 67,14,  3,-88,33,36,1},
+                {-.08f,12, 49, 38,35, 62,-74,23,25,.7f}}},
+        {.52f, {{-.11f,14, 46, 32,50, 60,-110,24,37,.6f},
+                {-.03f, 8,-14, 72,10, -5, -80,34,30,1},
+                { .02f,-7,-56, 48,44,-55, -35,18,21,.8f}}},
+        {.68f, {{ .08f,-18,-36,132,26,-14,  35,12,10,.5f},
+                {-.16f, 32, 20, 60,10,  0,-114,42,48,1},
+                {-.19f, 30, 28, 34,22, 12,-120,36,54,.8f}}},
+        {1.5f, {{-.22f, 24,-62,-35,56,-60,-78,30,66,.8f},
+                { .84f,-14,122,136,22, 20, 14,43,62,1.5f},
+                {-.21f, 34,360, 52,14,  0,-121,38,62,1.4f}}}
+    };
+    float t = fmaxf(0, p->action_timer);
+    if (p->action == PLAYER_RUN) {
+        float frame = fmodf(t*7.5f, 4);
+        int i = (int)frame;
+        return tween(run[i], run[i+1], frame-i);
+    }
+    if (p->action >= PLAYER_ATTACK_1 && p->action <= PLAYER_ULTIMATE_INFERNO) {
+        int index = p->action - PLAYER_ATTACK_1;
+        const Pose *k = attacks[index].keys;
+        t /= attacks[index].seconds;
+        if (t < .28f) return tween(rest,k[0],t/.28f);
+        if (t < .52f) return tween(k[0],k[1],(t-.28f)/.24f);
+        if (t < .74f) return tween(k[1],k[2],(t-.52f)/.22f);
+        Pose end = rest;
+        if (p->action == PLAYER_ULTIMATE_INFERNO) end.twist += 360;
+        return tween(k[2],end,fminf(1,(t-.74f)/.26f));
+    }
+    Pose breath = rest;
+    breath.height = .024f;
+    breath.lean = -1;
+    breath.elbow += 6;
+    return tween(rest,breath,.5f-.5f*cosf(t*2.7f));
+}
 
 static void pigment(unsigned int rgb) {
     if (shadow_pass) return;
@@ -42,6 +99,52 @@ static void plate(float y, float h, float x, float z, float taper, unsigned int 
         for (int j=0;j<8;j++) {
             int i=top?7-j:j;
             glVertex3f(x*r*ring[i][0],y+top*h,z*r*ring[i][1]);
+        }
+        glEnd();
+    }
+}
+
+static void halberd(void) {
+    plate(-1.02f,2.28f,.026f,.026f,1,iron);
+    for (int i=0;i<7;i++) plate(-.98f+i*.34f,.052f,.032f,.032f,1,gold);
+    plate(1.06f,.25f,.078f,.078f,.38f,silk);
+    plate(1.28f,.13f,.058f,.058f,1.5f,gold);
+    plate(1.41f,.47f,.088f,.045f,0,steel);
+    for (int s=-1;s<=1;s+=2) {
+        glPushMatrix();
+        glRotatef(s>0 ? 0:180,0,1,0);
+        glNormal3f(0,0,1);
+        pigment(gold);
+        glBegin(GL_TRIANGLES);
+        glVertex3f(0,1.32f,0); glVertex3f(.17f,1.39f,0); glVertex3f(0,1.46f,0);
+        glEnd();
+        pigment(steel);
+        glBegin(GL_QUAD_STRIP);
+        for (int j=-6;j<=6;j++) {
+            float u=j/6.f, y=1.4f+.27f*u;
+            glVertex3f(.24f-.16f*u*u,y,0);
+            glVertex3f(.14f-.06f*u*u,y,0);
+        }
+        glEnd();
+        glPopMatrix();
+    }
+}
+
+static void cape(float flare) {
+    for (int j=0;j<16;j++) {
+        glBegin(GL_QUAD_STRIP);
+        for (int i=-10;i<=10;i++) {
+            float u=i*.1f;
+            for (int k=0;k<2;k++) {
+                float v=(j+k)/16.f;
+                float wave=sinf(5*wind_time-7*v+u);
+                float fold=cosf(13*u+wave);
+                pigment(j==14 || abs(i)==9 ? gold : (fold>0 ? 0xe31c2c : silk));
+                glNormal3f(.55f*sinf(13*u+wave),.2f+flare,1);
+                glVertex3f(u*(.31f+.28f*v)+.15f*v*wave,
+                           .57f-v*(1.33f-.36f*flare)+v*v*(.09f*wave+.08f*u*u),
+                           .269f+v*(.37f+.74f*flare+.09f*wave)+.048f*fold);
+            }
         }
         glEnd();
     }
@@ -106,6 +209,7 @@ static void rig(Pose p, float left_knee) {
         plate(y,.017f,r+.004f,.219f,1,gold);
     }
     plate(.59f,.1f,.25f,.23f,.84f,silk);
+    cape(p.flare);
     glPushMatrix();
     glTranslatef(0,.628f,0);
     glRotatef(p.lean*.6f,1,0,0);
@@ -130,6 +234,12 @@ static void rig(Pose p, float left_knee) {
         plate(-.271f,.225f,.082f,.087f,1.25f,iron);
         glTranslatef(0,-.34f,0);
         plate(-.08f,.16f,.087f,.09f,1,gold);
+        if (s>0) {
+            glRotatef(-arm-elbow+p.lean,1,0,0);
+            glRotatef(p.swing,0,1,0);
+            glRotatef(p.tilt,1,0,0);
+            halberd();
+        }
         glPopMatrix();
     }
 }
@@ -156,8 +266,13 @@ void character_lubu_update(PlayerState *player, float dt) {
 
 void character_lubu_render(const PlayerState *player) {
     if (!wglGetCurrentContext()) return;
-    Pose pose = {0, 2, -8, 12, 28, -14, -25, 6, 10, 0};
+    Pose pose = sample_pose(player);
     float left_knee = pose.knee;
+    if (player->action == PLAYER_RUN) {
+        PlayerState opposite = *player;
+        opposite.action_timer += 2.f/7.5f;
+        left_knee = sample_pose(&opposite).knee;
+    }
     GLfloat sun[] = {-.36f+.045f*sinf(.25f*wind_time),1,-.84f,0};
     const GLfloat warm[] = {1,.79f,.55f,1}, fill[] = {.53f,.51f,.62f,1};
     GLfloat shadow[] = {1,0,0,0, -sun[0],0,-sun[2],0, 0,0,1,0, 0,0,0,1};
