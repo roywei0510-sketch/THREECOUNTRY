@@ -1,14 +1,31 @@
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "engine.h"
+#include "engine_video.h"
 
-int main(void) {
+int main(int argc, char **argv) {
     GameState state;
     memset(&state, 0, sizeof(state));
     state.mode = GAME_MODE_MANUAL;
     state.combat.time_scale = 1.0f;
 
+    const char *record_path = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--auto-demo") == 0) {
+            state.mode = GAME_MODE_AUTO_DEMO;
+        } else if (strcmp(argv[i], "--record-mp4") == 0 && i + 1 < argc) {
+            record_path = argv[++i];
+        }
+    }
+
     if (engine_init(&state, GAME_TARGET_WIDTH, GAME_TARGET_HEIGHT) != 0) {
+        fprintf(stderr, "[Main] Engine initialization failed.\n");
         return 1;
+    }
+
+    if (record_path) {
+        engine_video_start(record_path, GAME_TARGET_WIDTH, GAME_TARGET_HEIGHT, GAME_TARGET_FPS);
     }
 
     engine_run(&state);
