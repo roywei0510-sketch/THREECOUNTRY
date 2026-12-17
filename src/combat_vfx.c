@@ -17,10 +17,9 @@
 
 /* Battlefield & crowd configuration */
 #define ARENA_HALF_EXTENT 42.0f
-#define STAGE_CLEAR_KILL_GOAL 300u
+#define MAX_BOMBS 800
 #define TARGET_ENEMY_COUNT 168
 #define MIN_ENEMY_COUNT 140
-#define ENEMY_MAX_HP 220.0f
 #define FORTRESS_TREE_COUNT 18
 #define ENEMY_SEPARATION_RADIUS 1.25f
 #define PLAYER_SEPARATION_RADIUS 1.15f
@@ -136,7 +135,7 @@ static const float bomb_radius = 4.0f, bomb_delay = 1.2f;
 typedef struct {
     bool initialized;
     bool guarantee_bomb;
-    Bomb bombs[STAGE_CLEAR_KILL_GOAL + MAX_ENEMIES];
+    Bomb bombs[MAX_BOMBS];
     int bomb_count;
     uint32_t rng_state;
 
@@ -549,7 +548,7 @@ static void spawn_enemy_at_slot(GameState *state, int idx, float min_dist, float
     e->velocity = (Vec3){0.0f, 0.0f, 0.0f};
     e->rotation = (Vec3){0.0f, 0.0f, 0.0f};
     e->yaw = atan2f(px - e->position.x, pz - e->position.z);
-    e->hp = ENEMY_MAX_HP;
+    e->hp = game_get_difficulty_config(state->difficulty).enemy_max_hp;
     e->state_timer = 0.0f;
     e->state = ENEMY_ALIVE;
 
@@ -600,6 +599,7 @@ void guarantee_next_bomb(void) {
 static void roll_bomb(Vec3 pos) {
     if (!g_ctx.guarantee_bomb && rng_float01() >= .03f) return;
     g_ctx.guarantee_bomb = false;
+    if (g_ctx.bomb_count >= MAX_BOMBS) return;
     pos.y = .08f;
     g_ctx.bombs[g_ctx.bomb_count++] = (Bomb){pos, 0};
     spawn_shockwave(pos, .3f, bomb_radius, .15f, bomb_delay, 1, .19f, .02f);
@@ -629,11 +629,12 @@ static void apply_enemy_hit(GameState *state, int idx, float damage,
     aux->angular_vel.y = rng_range(-9.0f, 9.0f);
     aux->angular_vel.z = rng_range(6.0f, 13.0f) * (rng_float01() < 0.5f ? 1.0f : -1.0f);
 
-    /* Update combo & ultimate charge */
+    /* Update combo & ultimate charge (scaled by difficulty) */
     state->combat.combo_count += 1u;
     state->combat.combo_reset_timer = 4.0f;
     if (!is_inferno) {
-        state->player.ult_charge = clampf(state->player.ult_charge + 2.4f, 0.0f, 100.0f);
+        const DifficultyConfig dcfg = game_get_difficulty_config(state->difficulty);
+        state->player.ult_charge = clampf(state->player.ult_charge + dcfg.ult_charge_per_hit, 0.0f, 100.0f);
     }
 
     /* Count lethal blow immediately so HUD reflects kills crisply */
@@ -803,13 +804,14 @@ static void update_enemies(GameState *state, float dt) {
                     e->yaw = turn_towards(e->yaw, face_yaw, dt * 8.5f);
                 }
 
-                /* Enemy melee damage when close (no HP lock; player can die at 0 HP) */
+                /* Enemy melee damage when close (scaled by difficulty; player can die at 0 HP) */
                 if (aux->attack_cooldown > 0.0f) {
                     aux->attack_cooldown -= dt;
                 } else if (dist_p < 2.2f && state->player.action != PLAYER_ULTIMATE_INFERNO) {
+                    const DifficultyConfig dcfg = game_get_difficulty_config(state->difficulty);
                     aux->attack_cooldown = rng_range(1.1f, 2.0f);
                     if (state->player.hp > 0.0f) {
-                        state->player.hp = clampf(state->player.hp - 8.0f, 0.0f, state->player.max_hp);
+                        state->player.hp = clampf(state->player.hp - dcfg.enemy_attack_damage, 0.0f, state->player.max_hp);
                         state->camera.shake_intensity = clampf(state->camera.shake_intensity + 0.14f, 0.0f, 1.5f);
                         if (g_ctx.hit_sfx_cooldown <= 0.0f) {
                             ui_audio_play_sfx(SFX_HIT);
@@ -2681,6 +2683,82 @@ static void render_batched_vfx(const GameState *state) {
         }
     }
 
+    /* 1b. Batched 3D overhead HP bars for nearby or damaged soldiers (width & fill scaled by difficulty) */
+    {
+        const DifficultyConfig dcfg = game_get_difficulty_config(state->difficulty);
+        const float max_hp = (dcfg.enemy_max_hp > 1.0f) ? dcfg.enemy_max_hp : 220.0f;
+        const float half_w = 0.42f * clampf(0.76f + 0.24f * (max_hp / 220.0f), 0.72f, 1.32f);
+        const float half_h = 0.055f;
+        const float border = 0.022f;
+        const float px = state->player.position.x;
+        const float pz = state->player.position.z;
+
+        for (int i = 0; i < MAX_ENEMIES; ++i) {
+            const EnemyState *e = &state->enemies[i];
+            if (e->state == ENEMY_INACTIVE || e->state == ENEMY_DEAD || e->hp <= 0.0f) continue;
+
+            float ratio = clampf(e->hp / max_hp, 0.0f, 1.0f);
+            float dist_p = vec3_len_xz(e->position.x - px, e->position.z - pz);
+            if (ratio > 0.995f && dist_p > 15.0f) continue;
+
+            Vec3 center = {e->position.x, e->position.y + 2.28f, e->position.z};
+            float bg_w = half_w + border;
+            float bg_h = half_h + border;
+
+            Vec3 bl = {center.x - cam_right.x * bg_w - cam_up.x * bg_h,
+                       center.y - cam_right.y * bg_w - cam_up.y * bg_h,
+                       center.z - cam_right.z * bg_w - cam_up.z * bg_h};
+            Vec3 br = {center.x + cam_right.x * bg_w - cam_up.x * bg_h,
+                       center.y + cam_right.y * bg_w - cam_up.y * bg_h,
+                       center.z + cam_right.z * bg_w - cam_up.z * bg_h};
+            Vec3 tr = {center.x + cam_right.x * bg_w + cam_up.x * bg_h,
+                       center.y + cam_right.y * bg_w + cam_up.y * bg_h,
+                       center.z + cam_right.z * bg_w + cam_up.z * bg_h};
+            Vec3 tl = {center.x - cam_right.x * bg_w + cam_up.x * bg_h,
+                       center.y - cam_right.y * bg_w + cam_up.y * bg_h,
+                       center.z - cam_right.z * bg_w + cam_up.z * bg_h};
+
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         bl, 0.05f, 0.02f, 0.02f, 0.82f,
+                         br, 0.05f, 0.02f, 0.02f, 0.82f,
+                         tr, 0.08f, 0.03f, 0.02f, 0.82f);
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         bl, 0.05f, 0.02f, 0.02f, 0.82f,
+                         tr, 0.08f, 0.03f, 0.02f, 0.82f,
+                         tl, 0.08f, 0.03f, 0.02f, 0.82f);
+
+            float fill_r = -half_w + (2.0f * half_w) * ratio;
+            Vec3 fbl = {center.x - cam_right.x * half_w - cam_up.x * half_h,
+                        center.y - cam_right.y * half_w - cam_up.y * half_h,
+                        center.z - cam_right.z * half_w - cam_up.z * half_h};
+            Vec3 fbr = {center.x + cam_right.x * fill_r - cam_up.x * half_h,
+                        center.y + cam_right.y * fill_r - cam_up.y * half_h,
+                        center.z + cam_right.z * fill_r - cam_up.z * half_h};
+            Vec3 ftr = {center.x + cam_right.x * fill_r + cam_up.x * half_h,
+                        center.y + cam_right.y * fill_r + cam_up.y * half_h,
+                        center.z + cam_right.z * fill_r + cam_up.z * half_h};
+            Vec3 ftl = {center.x - cam_right.x * half_w + cam_up.x * half_h,
+                        center.y - cam_right.y * half_w + cam_up.y * half_h,
+                        center.z - cam_right.z * half_w + cam_up.z * half_h};
+
+            float r0 = (state->difficulty == DIFFICULTY_HELL) ? 0.78f : 0.82f;
+            float g0 = (state->difficulty == DIFFICULTY_HELL) ? 0.06f : (0.14f + 0.42f * ratio);
+            float b0 = (state->difficulty == DIFFICULTY_HELL) ? 0.28f : 0.08f;
+            float r1 = 1.0f;
+            float g1 = (state->difficulty == DIFFICULTY_HELL) ? (0.18f + 0.24f * ratio) : (0.28f + 0.56f * ratio);
+            float b1 = (state->difficulty == DIFFICULTY_HELL) ? 0.42f : 0.14f;
+
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         fbl, r0, g0, b0, 0.94f,
+                         fbr, r1, g1, b1, 0.94f,
+                         ftr, r1, g1, b1, 0.94f);
+            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
+                         fbl, r0, g0, b0, 0.94f,
+                         ftr, r1, g1, b1, 0.94f,
+                         ftl, r0, g0, b0, 0.94f);
+        }
+    }
+
     if (vfx_count > 0) {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glEnableClientState(GL_VERTEX_ARRAY);
@@ -2949,6 +3027,8 @@ void combat_init(GameState *state) {
     memset(&g_ctx, 0, sizeof(g_ctx));
     g_ctx.initialized = true;
     g_ctx.rng_state = 0xC41A51A7u;
+    g_ctx.prev_lmb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    g_ctx.prev_rmb = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
 
     state->combat.combo_count = 0u;
     state->combat.combo_reset_timer = 0.0f;
@@ -3009,8 +3089,9 @@ void combat_update(GameState *state, float dt) {
     }
 
     /* Handle Victory (Stage Clear) or Defeat (Lu Bu Killed) dramatic slow-mo freeze */
+    const uint32_t kill_goal = game_get_difficulty_config(state->difficulty).kill_goal;
     bool defeated = (state->player.hp <= 0.0f);
-    bool victorious = (!defeated && state->combat.kill_count >= STAGE_CLEAR_KILL_GOAL);
+    bool victorious = (!defeated && state->combat.kill_count >= kill_goal);
     if (defeated || victorious) {
         if (!g_ctx.outcome_announced) {
             g_ctx.outcome_announced = true;

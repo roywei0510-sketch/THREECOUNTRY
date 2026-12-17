@@ -13,6 +13,8 @@ typedef struct {
     bool prev_rmb;
     bool async_r;
     bool prev_async_r;
+    bool async_diff[4];
+    bool prev_async_diff[4];
     int last_mouse_x;
     int last_mouse_y;
     bool has_mouse_pos;
@@ -34,13 +36,19 @@ void engine_input_begin_frame(void) {
     s_in.bomb_pressed = false;
     s_in.prev_rmb = s_in.rmb;
     s_in.prev_async_r = s_in.async_r;
+    memcpy(s_in.prev_async_diff, s_in.async_diff, sizeof(s_in.async_diff));
     s_in.mouse_dx = 0.0f;
 }
 
 void engine_input_poll_async(HWND hwnd, int win_w, int win_h) {
     bool focused = (hwnd != NULL && GetForegroundWindow() == hwnd);
-    /* Physical key polling bypasses Chinese IME VK_PROCESSKEY swallowing 'R' */
+    /* Physical key polling bypasses Chinese IME VK_PROCESSKEY swallowing 'R' & '1'-'4' */
     s_in.async_r = focused && ((GetAsyncKeyState('R') & 0x8000) != 0);
+    for (int i = 0; i < 4; ++i) {
+        s_in.async_diff[i] = focused &&
+            (((GetAsyncKeyState('1' + i) & 0x8000) != 0) ||
+             ((GetAsyncKeyState(VK_NUMPAD1 + i) & 0x8000) != 0));
+    }
 
     if (hwnd != NULL && win_w > 0 && win_h > 0) {
         POINT pt;
@@ -99,6 +107,7 @@ bool engine_input_handle_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
             s_in.lmb = false;
             s_in.rmb = false;
             s_in.async_r = false;
+            memset(s_in.async_diff, 0, sizeof(s_in.async_diff));
             s_in.has_mouse_pos = false;
             *out_res = 0;
             return true;
@@ -164,6 +173,21 @@ bool engine_input_was_dodge_pressed(void) {
 
 bool engine_input_was_toggle_mode_pressed(void) {
     return s_in.keys[VK_F2] && !s_in.prev_keys[VK_F2];
+}
+
+bool engine_input_was_difficulty_menu_pressed(void) {
+    return s_in.keys[VK_F3] && !s_in.prev_keys[VK_F3];
+}
+
+int engine_input_get_pressed_difficulty_key(void) {
+    for (int i = 0; i < 4; ++i) {
+        if ((s_in.keys['1' + i] && !s_in.prev_keys['1' + i]) ||
+            (s_in.keys[VK_NUMPAD1 + i] && !s_in.prev_keys[VK_NUMPAD1 + i]) ||
+            (s_in.async_diff[i] && !s_in.prev_async_diff[i])) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 bool bomb_key_pressed(void) {

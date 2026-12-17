@@ -25,6 +25,34 @@ typedef enum {
 } GameMode;
 
 typedef enum {
+    DIFFICULTY_EASY = 0,   /* 簡單 */
+    DIFFICULTY_NORMAL = 1, /* 一般 */
+    DIFFICULTY_HARD = 2,   /* 困難 */
+    DIFFICULTY_HELL = 3,   /* 地獄 */
+    DIFFICULTY_COUNT = 4
+} DifficultyLevel;
+
+typedef struct {
+    uint32_t kill_goal;        /* 破關目標擊殺士兵數 */
+    float enemy_max_hp;        /* 士兵最大血量 */
+    float enemy_attack_damage; /* 士兵單次近戰攻擊力 */
+    float ult_charge_per_hit;  /* 每次命中累積大招條量 */
+} DifficultyConfig;
+
+static inline DifficultyConfig game_get_difficulty_config(DifficultyLevel level) {
+    static const DifficultyConfig k_configs[DIFFICULTY_COUNT] = {
+        /* 簡單 */ { 150u, 140.0f,  4.5f, 4.0f },
+        /* 一般 */ { 300u, 220.0f,  8.0f, 2.4f },
+        /* 困難 */ { 450u, 320.0f, 13.0f, 1.6f },
+        /* 地獄 */ { 600u, 450.0f, 20.0f, 1.0f }
+    };
+    if ((int)level < 0 || (int)level >= DIFFICULTY_COUNT) {
+        return k_configs[DIFFICULTY_NORMAL];
+    }
+    return k_configs[(int)level];
+}
+
+typedef enum {
     PLAYER_IDLE = 0,
     PLAYER_RUN,
     PLAYER_ATTACK_1,
@@ -83,6 +111,8 @@ typedef struct {
 typedef struct {
     bool running;
     GameMode mode;
+    DifficultyLevel difficulty;
+    bool difficulty_menu_open;
     float elapsed_time;
     PlayerState player;
     EnemyState enemies[MAX_ENEMIES];
