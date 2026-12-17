@@ -32,8 +32,7 @@ void guarantee_next_bomb(void);
 bool scene_fortress_render_ending(const PlayerState *player, float seconds);
 
 static bool battle_ended(const GameState *state) {
-    const uint32_t kill_goal = game_get_difficulty_config(state->difficulty).kill_goal;
-    return state->player.hp <= 0.0f || state->combat.kill_count >= kill_goal;
+    return game_is_defeated(state) || game_is_victorious(state);
 }
 
 static void reset_battle_state(GameState *state, double *ending_seconds,
@@ -365,7 +364,13 @@ void engine_run(GameState *state) {
 
             float scale = engine_clampf(state->combat.time_scale, 0.05f, 2.0f);
             float sim_dt = fixed_dt * scale;
-            state->elapsed_time += fixed_dt;
+            if (!battle_ended(state)) {
+                const float limit = game_get_difficulty_config(state->difficulty).time_limit_sec;
+                state->elapsed_time += fixed_dt;
+                if (state->elapsed_time > limit) {
+                    state->elapsed_time = limit;
+                }
+            }
 
             scene_fortress_update(sim_dt);
             character_lubu_update(&state->player, sim_dt);
@@ -399,7 +404,12 @@ void engine_run(GameState *state) {
         engine_render_begin_hdr_pass();
         engine_render_sync_fixed_pipeline();
         if (!state->difficulty_menu_open && battle_ended(state)) {
-            film_finished = scene_fortress_render_ending(&state->player, (float)ending_seconds);
+            PlayerState ending_player = state->player;
+            if (game_is_defeated(state)) {
+                /* 逾時敗北時同樣觸發呂布跪地畫戟脫手的敗北過場運鏡 */
+                ending_player.hp = 0.0f;
+            }
+            film_finished = scene_fortress_render_ending(&ending_player, (float)ending_seconds);
         } else {
             scene_fortress_render(&state->camera);
             PlayerState render_player = state->player;

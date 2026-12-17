@@ -2683,81 +2683,7 @@ static void render_batched_vfx(const GameState *state) {
         }
     }
 
-    /* 1b. Batched 3D overhead HP bars for nearby or damaged soldiers (width & fill scaled by difficulty) */
-    {
-        const DifficultyConfig dcfg = game_get_difficulty_config(state->difficulty);
-        const float max_hp = (dcfg.enemy_max_hp > 1.0f) ? dcfg.enemy_max_hp : 220.0f;
-        const float half_w = 0.42f * clampf(0.76f + 0.24f * (max_hp / 220.0f), 0.72f, 1.32f);
-        const float half_h = 0.055f;
-        const float border = 0.022f;
-        const float px = state->player.position.x;
-        const float pz = state->player.position.z;
-
-        for (int i = 0; i < MAX_ENEMIES; ++i) {
-            const EnemyState *e = &state->enemies[i];
-            if (e->state == ENEMY_INACTIVE || e->state == ENEMY_DEAD || e->hp <= 0.0f) continue;
-
-            float ratio = clampf(e->hp / max_hp, 0.0f, 1.0f);
-            float dist_p = vec3_len_xz(e->position.x - px, e->position.z - pz);
-            if (ratio > 0.995f && dist_p > 15.0f) continue;
-
-            Vec3 center = {e->position.x, e->position.y + 2.28f, e->position.z};
-            float bg_w = half_w + border;
-            float bg_h = half_h + border;
-
-            Vec3 bl = {center.x - cam_right.x * bg_w - cam_up.x * bg_h,
-                       center.y - cam_right.y * bg_w - cam_up.y * bg_h,
-                       center.z - cam_right.z * bg_w - cam_up.z * bg_h};
-            Vec3 br = {center.x + cam_right.x * bg_w - cam_up.x * bg_h,
-                       center.y + cam_right.y * bg_w - cam_up.y * bg_h,
-                       center.z + cam_right.z * bg_w - cam_up.z * bg_h};
-            Vec3 tr = {center.x + cam_right.x * bg_w + cam_up.x * bg_h,
-                       center.y + cam_right.y * bg_w + cam_up.y * bg_h,
-                       center.z + cam_right.z * bg_w + cam_up.z * bg_h};
-            Vec3 tl = {center.x - cam_right.x * bg_w + cam_up.x * bg_h,
-                       center.y - cam_right.y * bg_w + cam_up.y * bg_h,
-                       center.z - cam_right.z * bg_w + cam_up.z * bg_h};
-
-            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                         bl, 0.05f, 0.02f, 0.02f, 0.82f,
-                         br, 0.05f, 0.02f, 0.02f, 0.82f,
-                         tr, 0.08f, 0.03f, 0.02f, 0.82f);
-            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                         bl, 0.05f, 0.02f, 0.02f, 0.82f,
-                         tr, 0.08f, 0.03f, 0.02f, 0.82f,
-                         tl, 0.08f, 0.03f, 0.02f, 0.82f);
-
-            float fill_r = -half_w + (2.0f * half_w) * ratio;
-            Vec3 fbl = {center.x - cam_right.x * half_w - cam_up.x * half_h,
-                        center.y - cam_right.y * half_w - cam_up.y * half_h,
-                        center.z - cam_right.z * half_w - cam_up.z * half_h};
-            Vec3 fbr = {center.x + cam_right.x * fill_r - cam_up.x * half_h,
-                        center.y + cam_right.y * fill_r - cam_up.y * half_h,
-                        center.z + cam_right.z * fill_r - cam_up.z * half_h};
-            Vec3 ftr = {center.x + cam_right.x * fill_r + cam_up.x * half_h,
-                        center.y + cam_right.y * fill_r + cam_up.y * half_h,
-                        center.z + cam_right.z * fill_r + cam_up.z * half_h};
-            Vec3 ftl = {center.x - cam_right.x * half_w + cam_up.x * half_h,
-                        center.y - cam_right.y * half_w + cam_up.y * half_h,
-                        center.z - cam_right.z * half_w + cam_up.z * half_h};
-
-            float r0 = (state->difficulty == DIFFICULTY_HELL) ? 0.78f : 0.82f;
-            float g0 = (state->difficulty == DIFFICULTY_HELL) ? 0.06f : (0.14f + 0.42f * ratio);
-            float b0 = (state->difficulty == DIFFICULTY_HELL) ? 0.28f : 0.08f;
-            float r1 = 1.0f;
-            float g1 = (state->difficulty == DIFFICULTY_HELL) ? (0.18f + 0.24f * ratio) : (0.28f + 0.56f * ratio);
-            float b1 = (state->difficulty == DIFFICULTY_HELL) ? 0.42f : 0.14f;
-
-            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                         fbl, r0, g0, b0, 0.94f,
-                         fbr, r1, g1, b1, 0.94f,
-                         ftr, r1, g1, b1, 0.94f);
-            push_vfx_tri(&vfx_count, MAX_VFX_BATCH_VERTS,
-                         fbl, r0, g0, b0, 0.94f,
-                         ftr, r1, g1, b1, 0.94f,
-                         ftl, r0, g0, b0, 0.94f);
-        }
-    }
+    /* 士兵頭頂 3D 血條依需求隱藏，保持古戰場畫面純淨 */
 
     if (vfx_count > 0) {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -3088,10 +3014,9 @@ void combat_update(GameState *state, float dt) {
         }
     }
 
-    /* Handle Victory (Stage Clear) or Defeat (Lu Bu Killed) dramatic slow-mo freeze */
-    const uint32_t kill_goal = game_get_difficulty_config(state->difficulty).kill_goal;
-    bool defeated = (state->player.hp <= 0.0f);
-    bool victorious = (!defeated && state->combat.kill_count >= kill_goal);
+    /* Handle Victory (Stage Clear) or Defeat (Lu Bu Killed / 2m30s Timeout) dramatic slow-mo freeze */
+    bool defeated = game_is_defeated(state);
+    bool victorious = (!defeated && game_is_victorious(state));
     if (defeated || victorious) {
         if (!g_ctx.outcome_announced) {
             g_ctx.outcome_announced = true;

@@ -269,7 +269,12 @@ static void test_difficulty_scaling(void) {
     assert(easy.ult_charge_per_hit > norm.ult_charge_per_hit &&
            norm.ult_charge_per_hit > hard.ult_charge_per_hit &&
            hard.ult_charge_per_hit > hell.ult_charge_per_hit);
+    assert(fabsf(easy.time_limit_sec - 150.0f) < 0.01f &&
+           fabsf(norm.time_limit_sec - 150.0f) < 0.01f &&
+           fabsf(hard.time_limit_sec - 150.0f) < 0.01f &&
+           fabsf(hell.time_limit_sec - 150.0f) < 0.01f);
 
+    const float fixed_dt = 1.0f / (float)GAME_TARGET_FPS;
     for (int d = 0; d < DIFFICULTY_COUNT; ++d) {
         GameState state;
         memset(&state, 0, sizeof(state));
@@ -286,6 +291,19 @@ static void test_difficulty_scaling(void) {
         const DifficultyConfig cfg = game_get_difficulty_config((DifficultyLevel)d);
         assert(fabsf(state.enemies[0].hp - cfg.enemy_max_hp) < 0.01f);
         assert_state_sane(&state);
+
+        /* Verify 2m30s (150s) timeout triggers defeat on every difficulty */
+        state.combat.kill_count = cfg.kill_goal - 1u;
+        state.elapsed_time = cfg.time_limit_sec;
+        for (int f = 0; f < 45; ++f) {
+            step_simulation(&state, fixed_dt);
+            assert_state_sane(&state);
+        }
+        assert(game_is_timed_out(&state));
+        assert(game_is_defeated(&state));
+        assert(!game_is_victorious(&state));
+        assert(state.combat.time_scale < 0.8f);
+
         shutdown_headless_game();
     }
     printf("[PASS] test_difficulty_scaling (easy/normal/hard/hell verified)\n");

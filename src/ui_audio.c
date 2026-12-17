@@ -1534,6 +1534,10 @@ typedef enum {
     HUD_TEX_VICTORY_SUB,     /* 虎牢關攻破・鬼神無雙 */
     HUD_TEX_DEFEAT_TITLE,    /* 力竭陣亡 */
     HUD_TEX_DEFEAT_SUB,      /* 呂布戰死虎牢關 */
+    HUD_TEX_TIMEOUT_TITLE,   /* 逾時敗北 */
+    HUD_TEX_TIMEOUT_SUB,     /* 兩分半限時已盡・未能攻破虎牢關 */
+    HUD_TEX_TIMER_LABEL,     /* 破關限時 */
+    HUD_TEX_COLON_SEP,       /* : */
     HUD_TEX_MAX_COMBO_LABEL, /* 最高連擊 */
     HUD_TEX_BTN_RESTART,     /* 重新開始 */
     HUD_TEX_BTN_DIFF,        /* 切換難度 */
@@ -1867,12 +1871,16 @@ static void init_hud_textures(void) {
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_VICTORY_SUB],     hdc, L"\x864E\x7262\x95DC\x653B\x7834\x30FB\x9B3C\x795E\x7121\x96D9", 34, FW_BOLD, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_TITLE],    hdc, L"\x529B\x7AED\x9663\x4EA1", 96, FW_HEAVY, 4, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_SUB],      hdc, L"\x5442\x5E03\x6230\x6B7B\x864E\x7262\x95DC", 34, FW_BOLD, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_TIMEOUT_TITLE],   hdc, L"\x903E\x6642\x6557\x5317", 96, FW_HEAVY, 4, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_TIMEOUT_SUB],     hdc, L"\x5169\x5206\x534A\x9650\x6642\x5DF2\x76E1\x30FB\x672A\x80FD\x653B\x7834\x864E\x7262\x95DC", 34, FW_BOLD, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_TIMER_LABEL],     hdc, L"\x7834\x95DC\x9650\x6642", 21, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_COLON_SEP],       hdc, L":", 72, FW_HEAVY, 3, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MAX_COMBO_LABEL], hdc, L"\x6700\x9AD8\x9023\x64CA", 28, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_RESTART],     hdc, L"\x91CD\x65B0\x958B\x59CB", 32, FW_HEAVY, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_DIFF],        hdc, L"\x5207\x63DB\x96E3\x5EA6", 32, FW_HEAVY, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_QUIT],        hdc, L"\x96E2\x958B\x904A\x6232", 32, FW_HEAVY, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_END_HINT],        hdc, L"\x9EDE\x64CA\x6309\x9215\x6216\x6309 R \x9375\x8FD4\x56DE\x958B\x5C40", 22, FW_BOLD, 2, false);
-    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_MENU_TITLE], hdc, L"\x9078\x64C7\x6230\x5834\x96E3\x5EA6", 40, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_MENU_TITLE], hdc, L"\x9078\x64C7\x6230\x5834\x96E3\x5EA6\xFF08\x9650\x6642 02:30 \x7834\x95DC\xFF09", 38, FW_HEAVY, 3, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_MENU_HINT],  hdc, L"\x9EDE\x64CA\x5361\x7247\x6216\x6309 1-4 \x9375\x958B\x6230\xFF08\x6230\x4E2D\x6309 F3 \x5207\x63DB\x96E3\x5EA6\xFF09", 22, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_EASY],       hdc, L"\x7C21\x55AE", 46, FW_HEAVY, 3, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_NORMAL],     hdc, L"\x4E00\x822C", 46, FW_HEAVY, 3, true);
@@ -2392,6 +2400,108 @@ static void render_top_left_panel(const GameState *state) {
                          0.95f);
 }
 
+static void render_countdown_timer(const GameState *state) {
+    const float limit = game_get_difficulty_config(state->difficulty).time_limit_sec;
+    float rem = clampf(limit - state->elapsed_time, 0.0f, limit);
+    uint32_t total_sec = (uint32_t)ceilf(rem - 1e-4f);
+    if (rem <= 0.0f) {
+        total_sec = 0u;
+    }
+    uint32_t mins = total_sec / 60u;
+    uint32_t secs = total_sec % 60u;
+    float ratio = (limit > 0.1f) ? clampf(rem / limit, 0.0f, 1.0f) : 0.0f;
+
+    bool urgent = (rem <= 30.0f);
+    bool critical = (rem <= 10.0f);
+    float pulse = urgent ? (0.5f + 0.5f * sinf(g_hud_anim.time * (critical ? 11.0f : 6.0f))) : 0.0f;
+
+    const float pw = 252.0f;
+    const float ph = 104.0f;
+    const float px = (HUD_VIRTUAL_W - pw) * 0.5f;
+    const float py = 28.0f;
+    const float cut = 20.0f;
+
+    /* 1. 頂部中央黑紅金軍令計時牌 */
+    draw_chamfer_panel(px + 5.0f, py + 5.0f, pw, ph, cut, 0.02f, 0.01f, 0.01f, 0.55f);
+    draw_chamfer_panel(px, py, pw, ph, cut,
+                       urgent ? (0.14f + 0.14f * pulse) : 0.06f,
+                       0.03f, 0.03f, 0.88f);
+    draw_slanted_bar(px + 2.0f, py + 2.0f, pw - 6.0f, 5.0f, 0.0f,
+                     urgent ? 0.95f : 0.62f,
+                     urgent ? (0.16f + 0.24f * pulse) : 0.08f,
+                     0.06f, 0.95f,
+                     1.0f, urgent ? 0.45f : 0.72f, 0.22f, 0.90f);
+    draw_gold_corner_frame(px, py, pw, ph, cut, 1.0f);
+
+    /* 2. 「破關限時」標題 */
+    float lbl_scale = 0.82f;
+    float lbl_w = (float)g_hud_tex[HUD_TEX_TIMER_LABEL].draw_w * lbl_scale;
+    draw_hud_tex_scaled(HUD_TEX_TIMER_LABEL,
+                        px + (pw - lbl_w) * 0.5f - 4.0f, py + 8.0f,
+                        lbl_scale,
+                        1.0f,
+                        urgent ? (0.52f + 0.36f * pulse) : 0.86f,
+                        urgent ? 0.32f : 0.48f,
+                        0.96f);
+
+    /* 3. 等寬 MM:SS 倒數數字（02:30 -> 00:00 不抖動） */
+    float d_scale = critical ? (0.44f + 0.03f * pulse) : 0.44f;
+    float cell_w = (float)g_hud_tex[HUD_TEX_DIGIT_0].draw_w * d_scale * 0.74f;
+    float colon_scale = d_scale * 1.12f;
+    float colon_w = (float)g_hud_tex[HUD_TEX_COLON_SEP].draw_w * colon_scale * 0.72f;
+    float total_w = cell_w * 4.0f + colon_w;
+    float start_x = px + (pw - total_w) * 0.5f - 4.0f;
+    float num_y = py + 31.0f;
+
+    float nr = 1.0f;
+    float ng = urgent ? (0.24f + 0.52f * pulse) : 0.90f;
+    float nb = urgent ? (0.16f + 0.24f * pulse) : 0.42f;
+
+    int digits[4] = {
+        (int)((mins / 10u) % 10u),
+        (int)(mins % 10u),
+        (int)((secs / 10u) % 10u),
+        (int)(secs % 10u)
+    };
+    float cx = start_x;
+    for (int i = 0; i < 4; ++i) {
+        if (i == 2) {
+            float cw = (float)g_hud_tex[HUD_TEX_COLON_SEP].draw_w * colon_scale;
+            draw_hud_tex_scaled(HUD_TEX_COLON_SEP,
+                                cx + (colon_w - cw) * 0.5f, num_y + 2.0f,
+                                colon_scale, nr, ng, nb, 0.95f);
+            cx += colon_w;
+        }
+        HudTexId tid = (HudTexId)(HUD_TEX_DIGIT_0 + digits[i]);
+        float dw = (float)g_hud_tex[tid].draw_w * d_scale;
+        draw_hud_tex_scaled(tid, cx + (cell_w - dw) * 0.5f, num_y, d_scale, nr, ng, nb, 1.0f);
+        cx += cell_w;
+    }
+
+    /* 4. 底部沙漏倒數進度條 */
+    float bx = px + 18.0f;
+    float by = py + ph - 18.0f;
+    float bw = pw - 46.0f;
+    float bh = 8.0f;
+    draw_slanted_bar(bx, by, bw, bh, 5.0f,
+                     0.08f, 0.03f, 0.03f, 0.92f,
+                     0.04f, 0.02f, 0.02f, 0.92f);
+    if (ratio > 0.003f) {
+        draw_slanted_bar(bx + 1.0f, by + 1.0f, (bw - 2.0f) * ratio, bh - 2.0f, 5.0f,
+                         urgent ? 0.85f : 0.74f,
+                         urgent ? 0.10f : 0.26f,
+                         0.06f, 0.98f,
+                         1.0f,
+                         urgent ? (0.30f + 0.45f * pulse) : 0.84f,
+                         urgent ? 0.14f : 0.28f,
+                         0.98f);
+    }
+    draw_slanted_outline(bx, by, bw, bh, 5.0f, 1.3f,
+                         urgent ? 1.0f : 0.88f,
+                         urgent ? (0.35f + 0.40f * pulse) : 0.68f,
+                         0.24f, 0.92f);
+}
+
 static void render_low_hp_vignette(void) {
     if (g_hud_anim.low_hp_pulse <= 0.01f) {
         return;
@@ -2680,9 +2790,9 @@ static void render_difficulty_menu(const GameState *state) {
 }
 
 static void render_end_screen(const GameState *state) {
-    const uint32_t stage_clear_kills = game_get_difficulty_config(state->difficulty).kill_goal;
-    bool defeated = (state->player.hp <= 0.0f);
-    bool victorious = (!defeated && state->combat.kill_count >= stage_clear_kills);
+    bool timed_out = game_is_timed_out(state);
+    bool defeated = game_is_defeated(state);
+    bool victorious = (!defeated && game_is_victorious(state));
     float a = g_hud_anim.end_overlay_alpha;
     if ((!defeated && !victorious) || a <= 0.005f) {
         return;
@@ -2724,9 +2834,12 @@ static void render_end_screen(const GameState *state) {
                      victorious ? 1.0f : 0.45f, victorious ? 0.90f : 0.05f, 0.25f, 0.95f * ease);
     draw_gold_corner_frame(card_x, card_y, card_w, card_h, 42.0f, ease);
 
-    /* 3. 大型書法標題（破城大捷 / 力竭陣亡） */
-    HudTexId title_id = victorious ? HUD_TEX_VICTORY_TITLE : HUD_TEX_DEFEAT_TITLE;
-    HudTexId sub_id = victorious ? HUD_TEX_VICTORY_SUB : HUD_TEX_DEFEAT_SUB;
+    /* 3. 大型書法標題（破城大捷 / 力竭陣亡 / 逾時敗北） */
+    bool show_timeout = (!victorious && state->player.hp > 0.0f && timed_out);
+    HudTexId title_id = victorious ? HUD_TEX_VICTORY_TITLE :
+                        (show_timeout ? HUD_TEX_TIMEOUT_TITLE : HUD_TEX_DEFEAT_TITLE);
+    HudTexId sub_id = victorious ? HUD_TEX_VICTORY_SUB :
+                      (show_timeout ? HUD_TEX_TIMEOUT_SUB : HUD_TEX_DEFEAT_SUB);
     float title_scale = (1.16f - 0.16f * ease) * 1.15f;
     float tw = (float)g_hud_tex[title_id].draw_w * title_scale;
     float th = (float)g_hud_tex[title_id].draw_h * title_scale;
@@ -2947,9 +3060,8 @@ void ui_audio_update(const GameState *state, float dt) {
     g_hud_anim.mode_flash = fmaxf(0.0f, g_hud_anim.mode_flash - step * 2.8f);
 
     /* 重新開始對戰時同步歸零統計與結算畫面，並重啟戰場配樂開篇雷鼓 */
-    const uint32_t stage_clear_kills = game_get_difficulty_config(state->difficulty).kill_goal;
-    bool defeated = (!state->difficulty_menu_open && state->player.hp <= 0.0f);
-    bool victorious = (!state->difficulty_menu_open && !defeated && state->combat.kill_count >= stage_clear_kills);
+    bool defeated = (!state->difficulty_menu_open && game_is_defeated(state));
+    bool victorious = (!state->difficulty_menu_open && !defeated && game_is_victorious(state));
     if (!defeated && !victorious &&
         state->combat.kill_count == 0u && state->combat.combo_count == 0u && state->elapsed_time < 0.25f) {
         if (g_hud_anim.end_overlay_alpha > 0.05f || g_hud_anim.max_combo > 0u || g_bgm.battle_outcome != 0) {
@@ -3066,6 +3178,7 @@ void ui_audio_render_hud(const GameState *state) {
     } else {
         render_low_hp_vignette();
         render_top_left_panel(state);
+        render_countdown_timer(state);
         render_combo_panel(state);
         render_end_screen(state);
     }
