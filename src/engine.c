@@ -32,7 +32,22 @@ void guarantee_next_bomb(void);
 bool scene_fortress_render_ending(const PlayerState *player, float seconds);
 
 static bool battle_ended(const GameState *state) {
-    return state->player.hp <= 0.0f || state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS_GOAL;
+    const uint32_t kill_goal = game_get_difficulty_config(state->difficulty).kill_goal;
+    return state->player.hp <= 0.0f || state->combat.kill_count >= kill_goal;
+}
+
+static void reset_battle_state(GameState *state, double *ending_seconds,
+                               bool *film_finished, bool *results_visible) {
+    *ending_seconds = 0.0;
+    *film_finished = false;
+    *results_visible = false;
+    state->elapsed_time = 0.0f;
+    state->combat.time_scale = 1.0f;
+    s_plat.cam_orbit_yaw = 0.0f;
+    state->camera.position = (Vec3){0.0f, 3.1f, 7.5f};
+    state->camera.target = (Vec3){0.0f, 1.45f, 0.0f};
+    character_lubu_init(&state->player);
+    combat_init(state);
 }
 
 static LRESULT CALLBACK engine_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -248,9 +263,41 @@ void engine_run(GameState *state) {
 
         engine_input_poll_async(s_plat.hwnd, s_plat.win_width, s_plat.win_height);
 
-        if (!battle_ended(state) && bomb_key_pressed()) guarantee_next_bomb();
-        if (!battle_ended(state) && engine_input_was_toggle_mode_pressed()) {
-            state->mode = (state->mode == GAME_MODE_MANUAL) ? GAME_MODE_AUTO_DEMO : GAME_MODE_MANUAL;
+        if (state->difficulty_menu_open) {
+            int chosen = engine_input_get_pressed_difficulty_key();
+            if (chosen < 0 && engine_input_was_lmb_pressed()) {
+                float mx = engine_input_get_hud_mouse_x();
+                float my = engine_input_get_hud_mouse_y();
+                for (int tier = 0; tier < DIFFICULTY_COUNT; ++tier) {
+                    if (engine_input_point_in_rect(mx, my,
+                            hud_diff_card_x(tier), hud_diff_card_y(tier),
+                            HUD_DIFF_CARD_W, HUD_DIFF_CARD_H)) {
+                        chosen = tier;
+                        break;
+                    }
+                }
+            }
+            if (chosen >= 0 && chosen < DIFFICULTY_COUNT) {
+                state->difficulty = (DifficultyLevel)chosen;
+                state->difficulty_menu_open = false;
+                reset_battle_state(state, &ending_seconds, &film_finished, &results_visible);
+            }
+        } else {
+            if (!battle_ended(state) && bomb_key_pressed()) guarantee_next_bomb();
+            if (!battle_ended(state) && engine_input_was_toggle_mode_pressed()) {
+                state->mode = (state->mode == GAME_MODE_MANUAL) ? GAME_MODE_AUTO_DEMO : GAME_MODE_MANUAL;
+            }
+            if (!battle_ended(state) && engine_input_was_difficulty_menu_pressed()) {
+                state->difficulty_menu_open = true;
+            }
+            if (!battle_ended(state) && engine_input_was_lmb_pressed()) {
+                float mx = engine_input_get_hud_mouse_x();
+                float my = engine_input_get_hud_mouse_y();
+                if (engine_input_point_in_rect(mx, my,
+                        HUD_BADGE_DIFF_X, HUD_BADGE_DIFF_Y, HUD_BADGE_DIFF_W, HUD_BADGE_DIFF_H)) {
+                    state->difficulty_menu_open = true;
+                }
+            }
         }
         if (engine_input_was_toggle_record_pressed()) {
             if (engine_video_is_recording()) {
@@ -260,8 +307,9 @@ void engine_run(GameState *state) {
             }
         }
 
-        if (results_visible) {
+        if (results_visible && !state->difficulty_menu_open) {
             bool want_restart = engine_input_was_restart_pressed();
+            bool want_diff = engine_input_was_difficulty_menu_pressed();
             bool want_quit = false;
 
             if (engine_input_was_lmb_pressed()) {
@@ -270,6 +318,9 @@ void engine_run(GameState *state) {
                 if (engine_input_point_in_rect(mx, my,
                         HUD_BTN_RESTART_X, HUD_BTN_RESTART_Y, HUD_BTN_RESTART_W, HUD_BTN_RESTART_H)) {
                     want_restart = true;
+                } else if (engine_input_point_in_rect(mx, my,
+                        HUD_BTN_DIFF_X, HUD_BTN_DIFF_Y, HUD_BTN_DIFF_W, HUD_BTN_DIFF_H)) {
+                    want_diff = true;
                 } else if (engine_input_point_in_rect(mx, my,
                         HUD_BTN_QUIT_X, HUD_BTN_QUIT_Y, HUD_BTN_QUIT_W, HUD_BTN_QUIT_H)) {
                     want_quit = true;
@@ -280,17 +331,10 @@ void engine_run(GameState *state) {
                 state->running = false;
                 break;
             }
-            if (want_restart) {
-                ending_seconds = 0.0;
-                film_finished = false;
-                results_visible = false;
-                state->elapsed_time = 0.0f;
-                state->combat.time_scale = 1.0f;
-                s_plat.cam_orbit_yaw = 0.0f;
-                state->camera.position = (Vec3){0.0f, 3.1f, 7.5f};
-                state->camera.target = (Vec3){0.0f, 1.45f, 0.0f};
-                character_lubu_init(&state->player);
-                combat_init(state);
+            if (want_diff) {
+                state->difficulty_menu_open = true;
+            } else if (want_restart) {
+                reset_battle_state(state, &ending_seconds, &film_finished, &results_visible);
             }
         }
 
@@ -301,6 +345,24 @@ void engine_run(GameState *state) {
         accumulator += frame_sec;
 
         while (accumulator >= (double)fixed_dt) {
+            if (state->difficulty_menu_open) {
+                /* 難度選擇畫面：緩慢環繞虎牢關背景，暫停戰鬥模擬避免開戰前遭敵兵圍攻 */
+                scene_fortress_update(fixed_dt);
+                s_plat.cam_orbit_yaw += fixed_dt * 0.22f;
+                Vec3 p = state->player.position;
+                Vec3 tgt = {p.x, p.y + 1.65f, p.z};
+                Vec3 raw_pos = {
+                    p.x + sinf(s_plat.cam_orbit_yaw) * 8.2f,
+                    p.y + 3.4f,
+                    p.z + cosf(s_plat.cam_orbit_yaw) * 8.2f
+                };
+                state->camera.target = tgt;
+                state->camera.position = resolve_camera_wall_collision(tgt, raw_pos);
+                ui_audio_update(state, fixed_dt);
+                accumulator -= (double)fixed_dt;
+                continue;
+            }
+
             float scale = engine_clampf(state->combat.time_scale, 0.05f, 2.0f);
             float sim_dt = fixed_dt * scale;
             state->elapsed_time += fixed_dt;
@@ -336,7 +398,7 @@ void engine_run(GameState *state) {
         /* Pass 2: HDR Scene + Fixed-Pipeline Character/Fortress/Combat */
         engine_render_begin_hdr_pass();
         engine_render_sync_fixed_pipeline();
-        if (battle_ended(state)) {
+        if (!state->difficulty_menu_open && battle_ended(state)) {
             film_finished = scene_fortress_render_ending(&state->player, (float)ending_seconds);
         } else {
             scene_fortress_render(&state->camera);
@@ -351,7 +413,7 @@ void engine_run(GameState *state) {
 
         /* Pass 4: HUD onto 1920x1080 Final FBO so MP4 captures both 3D + HUD */
         engine_render_bind_final_fbo();
-        if (!battle_ended(state) || results_visible) {
+        if (state->difficulty_menu_open || !battle_ended(state) || results_visible) {
             ui_audio_render_hud(state);
         }
 

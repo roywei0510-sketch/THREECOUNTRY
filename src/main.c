@@ -8,14 +8,24 @@ int main(int argc, char **argv) {
     GameState state;
     memset(&state, 0, sizeof(state));
     state.mode = GAME_MODE_MANUAL;
+    state.difficulty = DIFFICULTY_NORMAL;
+    state.difficulty_menu_open = true;
     state.combat.time_scale = 1.0f;
 
     const char *record_path = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--auto-demo") == 0) {
             state.mode = GAME_MODE_AUTO_DEMO;
+            state.difficulty_menu_open = false;
         } else if (strcmp(argv[i], "--record-mp4") == 0 && i + 1 < argc) {
             record_path = argv[++i];
+        } else if (strcmp(argv[i], "--difficulty") == 0 && i + 1 < argc) {
+            const char *lvl = argv[++i];
+            if (strcmp(lvl, "easy") == 0) state.difficulty = DIFFICULTY_EASY;
+            else if (strcmp(lvl, "normal") == 0) state.difficulty = DIFFICULTY_NORMAL;
+            else if (strcmp(lvl, "hard") == 0) state.difficulty = DIFFICULTY_HARD;
+            else if (strcmp(lvl, "hell") == 0) state.difficulty = DIFFICULTY_HELL;
+            state.difficulty_menu_open = false;
         }
     }
 

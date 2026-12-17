@@ -23,6 +23,8 @@ static void init_headless_game(GameState *state, GameMode mode) {
     memset(state, 0, sizeof(*state));
     state->running = true;
     state->mode = mode;
+    state->difficulty = DIFFICULTY_NORMAL;
+    state->difficulty_menu_open = false;
     state->camera.fov_deg = 60.0f;
     state->camera.position = (Vec3){0.0f, 3.1f, 7.5f};
     state->camera.target = (Vec3){0.0f, 1.45f, 0.0f};
@@ -253,6 +255,42 @@ static void test_hp_no_lock_and_victory_defeat_states(void) {
     printf("[PASS] test_hp_no_lock_and_victory_defeat_states\n");
 }
 
+static void test_difficulty_scaling(void) {
+    const DifficultyConfig easy = game_get_difficulty_config(DIFFICULTY_EASY);
+    const DifficultyConfig norm = game_get_difficulty_config(DIFFICULTY_NORMAL);
+    const DifficultyConfig hard = game_get_difficulty_config(DIFFICULTY_HARD);
+    const DifficultyConfig hell = game_get_difficulty_config(DIFFICULTY_HELL);
+
+    assert(easy.kill_goal < norm.kill_goal && norm.kill_goal < hard.kill_goal && hard.kill_goal < hell.kill_goal);
+    assert(easy.enemy_max_hp < norm.enemy_max_hp && norm.enemy_max_hp < hard.enemy_max_hp && hard.enemy_max_hp < hell.enemy_max_hp);
+    assert(easy.enemy_attack_damage < norm.enemy_attack_damage &&
+           norm.enemy_attack_damage < hard.enemy_attack_damage &&
+           hard.enemy_attack_damage < hell.enemy_attack_damage);
+    assert(easy.ult_charge_per_hit > norm.ult_charge_per_hit &&
+           norm.ult_charge_per_hit > hard.ult_charge_per_hit &&
+           hard.ult_charge_per_hit > hell.ult_charge_per_hit);
+
+    for (int d = 0; d < DIFFICULTY_COUNT; ++d) {
+        GameState state;
+        memset(&state, 0, sizeof(state));
+        state.running = true;
+        state.mode = GAME_MODE_MANUAL;
+        state.difficulty = (DifficultyLevel)d;
+        state.difficulty_menu_open = false;
+        state.combat.time_scale = 1.0f;
+        scene_fortress_init();
+        character_lubu_init(&state.player);
+        combat_init(&state);
+        ui_audio_init();
+
+        const DifficultyConfig cfg = game_get_difficulty_config((DifficultyLevel)d);
+        assert(fabsf(state.enemies[0].hp - cfg.enemy_max_hp) < 0.01f);
+        assert_state_sane(&state);
+        shutdown_headless_game();
+    }
+    printf("[PASS] test_difficulty_scaling (easy/normal/hard/hell verified)\n");
+}
+
 static void test_single_exe_artifact_present(void) {
     DWORD attr = GetFileAttributesA("build\\ChixiaPass.exe");
     assert(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
@@ -265,6 +303,7 @@ int main(void) {
     test_auto_demo_inferno_and_60fps_perf();
     test_fortress_wall_collision_bounds();
     test_hp_no_lock_and_victory_defeat_states();
+    test_difficulty_scaling();
     test_single_exe_artifact_present();
     printf("[ALL SMOKE TESTS PASSED]\n");
     return 0;
