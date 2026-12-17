@@ -389,9 +389,956 @@ typedef struct {
 
 static AudioMixer g_mixer;
 
+/* =========================================================================
+ * 中國古戰場原聲國樂物理建模配樂系統（激戰曲／破關凱歌／敗北悲歌 三首獨立樂章）
+ *
+ * 聲學建模設計（徹底去除電子鋸齒波、808 電子鼓與機械琶音感）：
+ * 1. 牛皮大建鼓／堂鼓：圓形鼓膜貝索非諧波模態（1.0 : 1.59 : 2.14 : 2.30）＋木桶共鳴＋雙槌擊（Flam）
+ * 2. 堂鼓鼓幫（木擊）與蘇州大銅鑼／青銅編鐘：三模態硬木共鳴＋開鑼延遲金屬氣浪湧現（Gong Bloom）
+ * 3. 六複音古箏／琵琶／古琴（6-Voice Polyphonic Karplus-Strong 波導＋桐木共鳴箱雙峰濾波＋五聲刮奏／掃弦排程）
+ * 4. 紫檀蟒皮二胡與竹笛（Helmholtz 擦弦波＋二胡三峰木腔鼻音共鳴＋竹笛吐音氣流與笛膜泛音＋傳統滑音與壓揉）
+ * 5. 低音擦弦大提琴群與古銅角（純低次諧波＋二階狀態變數共鳴濾波呼吸起伏，無高頻電子毛刺）
+ * ========================================================================= */
+
+#define BGM_STEP_BATTLE    6240u   /* 106 BPM 沉穩史詩戰場行進律動 */
+#define BGM_STEP_VICTORY   6890u   /* 96 BPM  莊嚴輝煌破城凱歌 */
+#define BGM_STEP_DEFEAT    11405u  /* 58 BPM  淒涼蒼茫英雄末路悲歌 */
+
+#define BGM_LEN_BATTLE     128u
+#define BGM_LEN_ENDING     64u
+
+#define BGM_NUM_STRINGS    6
+#define BGM_KS_BUF_SIZE    2048u
+#define BGM_MAX_PLUCK_Q    12
+
+#define BGM_COMB_0_LEN     1483u
+#define BGM_COMB_1_LEN     1787u
+#define BGM_COMB_2_LEN     1997u
+#define BGM_COMB_3_LEN     2213u
+#define BGM_AP_0_LEN       263u
+#define BGM_AP_1_LEN       97u
+
+/* 二階 Chamberlin 狀態變數共鳴濾波器（用於樂器木腔、鼓桶、號角共鳴） */
+typedef struct {
+    float lp;
+    float bp;
+} BgmSvf;
+
+typedef struct {
+    float buf[BGM_KS_BUF_SIZE];
+    uint32_t write_idx;
+    float delay_samples;
+    float prev_out;
+    float damping;
+    float tone_blend;
+    float gain_l;
+    float gain_r;
+    bool active;
+} KarplusString;
+
+typedef struct {
+    bool active;
+    uint32_t delay_samples;
+    float freq_hz;
+    float brightness;
+    float damping;
+    float tone_blend;
+    float gain;
+    float pan;
+} QueuedPluck;
+
+typedef struct {
+    bool initialized;
+    uint32_t rng;
+    int active_mode;          /* 0: 虎牢激戰, 1: 破城凱歌, -1: 英雄悲歌 */
+    uint32_t step_index;
+    uint32_t step_sample;
+
+    /* 主執行緒 ui_audio_update 傳入的即時戰況 */
+    volatile float target_intensity;
+    volatile int battle_outcome;
+    volatile LONG restart_requested;
+
+    float intensity;
+    float duck_gain;
+    float master_fade_in;
+
+    /* 1. 牛皮大建鼓（含雙槌擊排程）與木製鼓幫 */
+    bool drum_active;
+    float drum_time;
+    float drum_f0;
+    float drum_gain;
+    float drum_pan;
+    float drum_p0, drum_p1, drum_p2, drum_p3;
+    BgmSvf drum_shell_svf;
+    BgmSvf drum_slap_svf;
+
+    bool flam_pending;
+    uint32_t flam_delay;
+    float flam_gain;
+    float flam_pan;
+
+    bool rim_active;
+    float rim_time;
+    float rim_gain;
+    BgmSvf rim_svf1;
+    BgmSvf rim_svf2;
+
+    /* 2. 蘇州大銅鑼（Tam-Tam）與青銅編鐘 */
+    bool gong_active;
+    float gong_time;
+    float gong_gain;
+    float gong_p0, gong_p1, gong_p2, gong_p3;
+    BgmSvf gong_wash_svf;
+
+    bool bell_active;
+    float bell_time;
+    float bell_freq;
+    float bell_gain;
+    float bell_p1, bell_p2, bell_p3, bell_p4;
+
+    /* 3. 低音大提琴群與古銅角和聲底盤 */
+    float bass_freq_cur;
+    float bass_freq_target;
+    float bass_env;
+    float bass_swell;
+    float bass_p_sub;
+    float bass_p_root1;
+    float bass_p_root2;
+    float bass_p_fifth;
+    float bass_drift_phase;
+    BgmSvf bass_body_svf;
+
+    /* 4. 六複音古箏／琵琶／古琴波導群＋桐木共鳴箱＋刮奏排程佇列 */
+    KarplusString strings[BGM_NUM_STRINGS];
+    int next_string_idx;
+    QueuedPluck pluck_q[BGM_MAX_PLUCK_Q];
+    BgmSvf zither_box_low;
+    BgmSvf zither_box_mid;
+
+    /* 5. 紫檀蟒皮二胡與竹笛主奏 */
+    float lead_freq_cur;
+    float lead_freq_target;
+    float lead_glide_rate;
+    float lead_env;
+    float lead_target_env;
+    float lead_note_age;
+    float lead_dizi_mix;      /* 0.0 = 純獨奏悲愴二胡, 0.5 = 二胡竹笛齊奏, 0.85 = 清亮竹笛領奏 */
+    float lead_phase;
+    float lead_dizi_phase;
+    float lead_vib_phase;
+    BgmSvf erhu_f1;           /* 610 Hz  二胡琴筒木腔 */
+    BgmSvf erhu_f2;           /* 1260 Hz 二胡標誌性鼻音共鳴峰 */
+    BgmSvf erhu_f3;           /* 2550 Hz 蟒皮高頻光澤 */
+    BgmSvf dizi_chiff_svf;    /* 1950 Hz 竹笛吹口氣音 */
+    BgmSvf dizi_dimo_svf;     /* 2950 Hz 竹笛笛膜共鳴 */
+
+    /* 6. 虎牢關朔風環境音 */
+    float wind_phase;
+    BgmSvf wind_svf;
+
+    /* 7. 立體聲峽谷大堂殘響 */
+    float comb0[BGM_COMB_0_LEN];
+    float comb1[BGM_COMB_1_LEN];
+    float comb2[BGM_COMB_2_LEN];
+    float comb3[BGM_COMB_3_LEN];
+    uint32_t c_idx0, c_idx1, c_idx2, c_idx3;
+    float c_store0, c_store1, c_store2, c_store3;
+
+    float ap0_l[BGM_AP_0_LEN];
+    float ap0_r[BGM_AP_0_LEN];
+    float ap1_l[BGM_AP_1_LEN];
+    float ap1_r[BGM_AP_1_LEN];
+    uint32_t ap_idx0, ap_idx1;
+} BgmSynth;
+
+static BgmSynth g_bgm;
+
+static float bgm_midi_to_hz(int midi_note) {
+    return 440.0f * powf(2.0f, ((float)midi_note - 69.0f) * (1.0f / 12.0f));
+}
+
+static void bgm_svf_step(BgmSvf *s, float in, float f_coeff, float q_damp,
+                         float *out_lp, float *out_bp) {
+    float hp = in - s->lp - q_damp * s->bp;
+    s->bp += f_coeff * hp;
+    s->lp += f_coeff * s->bp;
+    /* 防止極端數值發散 */
+    s->bp = clampf(s->bp, -4.0f, 4.0f);
+    s->lp = clampf(s->lp, -4.0f, 4.0f);
+    if (out_lp) *out_lp = s->lp;
+    if (out_bp) *out_bp = s->bp;
+}
+
+/* =========================================================================
+ * 三首獨立古風樂章樂譜定義
+ *   > 0 : 觸發新音符（MIDI 音高）
+ *   -1  : 延音連弓／連氣（Sustain）
+ *    0  : 換氣休止
+ * ========================================================================= */
+
+/* 【一、激戰曲：虎牢烽火・萬軍破陣】（16 小節 128 步，D 羽／商古戰場調式） */
+static const int8_t k_battle_bass[16] = {
+    38, 38, 36, 38,   34, 36, 38, 38,
+    34, 36, 38, 31,   34, 36, 33, 38
+};
+
+static const int8_t k_battle_lead[128] = {
+    /* Bar 1-2: 戰鼓大鑼起勢（留白讓大建鼓雙槌擊與古箏刮奏震撼開場，第 2 小節二胡蒼勁破空切入） */
+     0,  0,  0,  0,  0,  0, 62, -1,   69, -1, -1, -1, -1, 72, 69, -1,
+    /* Bar 3-4: G4 -> A4 -> C5 --- D5 -> C5 -> A4 --- */
+    67, -1, 69, -1, 72, -1, -1, 74,   72, -1, 69, -1, 67, 65, 62,  0,
+    /* Bar 5-6: 英雄主題昂揚（二胡＋竹笛齊奏）D5 --- F5 - E5 - D5 | Bb: D5 -> F5 -> G5 -> A5 */
+    74, -1, -1, -1, 77, 76, 74, 72,   74, -1, 77, -1, 79, -1, 81, -1,
+    /* Bar 7-8: C: G5 -> F5 -> E5 -> C5 | Dm: D5 --- A4 --- */
+    79, -1, 77, 76, 74, -1, 72, -1,   74, -1, -1, -1, 69, -1, -1,  0,
+    /* Bar 9-10: 一騎當千高潮 Bb: A5 --- G5 - F5 | C: G5 --- E5 - C5 */
+    81, -1, -1, 79, 77, -1, 74, -1,   79, -1, -1, 76, 74, -1, 72, -1,
+    /* Bar 11-12: Dm: D5 - F5 - A5 --- | Gm: G5 - F5 - E5 - D5 */
+    74, -1, 77, -1, 81, -1, -1, 79,   77, -1, 76, -1, 74, -1, 69,  0,
+    /* Bar 13-14: Bb: F5 --- D5 - F5 | C: G5 --- A5 - G5 */
+    77, -1, -1, 74, 77, -1, 74, -1,   79, -1, -1, 81, 79, -1, 76, -1,
+    /* Bar 15-16: A: E5 - F5 - E5 - C#5 | Dm: D5 ====== */
+    76, -1, 77, 76, 74, -1, 73, -1,   74, -1, -1, -1, -1, -1,  0,  0
+};
+
+/* 【二、破關凱歌：轅門大捷・威震華夏】（8 小節 64 步，輝煌明亮 D 宮大調五聲：D E F# A B） */
+static const int8_t k_victory_bass[8] = {
+    38, 38, 43, 45,   47, 43, 45, 38
+};
+
+static const int8_t k_victory_lead[64] = {
+    /* Bar 1-2: 編鐘金鑼齊鳴，竹笛清亮昂首 D5 --- E5 - F#5 | A5 --- F#5 - E5 */
+    74, -1, -1, 76, 78, -1, -1, -1,   81, -1, -1, 78, 76, -1, 74, -1,
+    /* Bar 3-4: G: B5(83) --- A5 - F#5 | A: E5 - F#5 - A5 --- */
+    83, -1, -1, 81, 78, -1, 74, -1,   76, -1, 78, -1, 81, -1, -1,  0,
+    /* Bar 5-6: Bm->G: F#5 - A5 - B5 --- | A5 - F#5 - E5 - D5 */
+    78, -1, 81, -1, 83, -1, -1, 81,   78, -1, 76, -1, 74, -1, 71, -1,
+    /* Bar 7-8: A->D: E5 - F#5 - A5 (輝煌頂點) | D5 ====== */
+    76, -1, 78, -1, 81, -1, 78, -1,   74, -1, -1, -1, -1, -1, -1,  0
+};
+
+/* 【三、敗北悲歌：殘陽喋血・英雄末路】（8 小節 64 步，淒涼 D 羽悲調，獨奏二胡泣訴＋古琴散音） */
+static const int8_t k_defeat_bass[8] = {
+    38, 34, 36, 38,   31, 34, 33, 38
+};
+
+static const int8_t k_defeat_lead[64] = {
+    /* Bar 1-2: 孤鑼殘鼓後二胡哽咽滑音切入 A4 -> Bb4 -> A4 --- | F4 -> E4 -> D4 --- */
+     0,  0, 69, -1, 70, 69, -1, -1,   65, -1, 64, -1, 62, -1, -1,  0,
+    /* Bar 3-4: C->Dm: G4 --- F4 - E4 | F4 --- A4 --- */
+    67, -1, -1, 65, 64, -1, 60, -1,   62, -1, 65, -1, 69, -1, -1,  0,
+    /* Bar 5-6: Gm->Bb: D5(泣血高音) --- Bb4 - A4 | G4 --- F4 - D4 */
+    74, -1, -1, 70, 69, -1, -1, 67,   65, -1, -1, 64, 62, -1, -1,  0,
+    /* Bar 7-8: A->Dm: E4 --- F4 - E4 - C#4 | D4 ====== (長嘆消散於風聲) */
+    64, -1, 65, 64, 62, -1, 61, -1,   62, -1, -1, -1, -1, -1,  0,  0
+};
+
+static void bgm_trigger_pluck_now(BgmSynth *b, float freq_hz, float brightness,
+                                  float damping, float tone_blend, float gain, float pan) {
+    if (freq_hz < 45.0f) freq_hz = 45.0f;
+    float delay = (float)AUDIO_SAMPLE_RATE / freq_hz;
+    if (delay >= (float)(BGM_KS_BUF_SIZE - 4u)) {
+        delay = (float)(BGM_KS_BUF_SIZE - 4u);
+    }
+    if (delay < 10.0f) delay = 10.0f;
+
+    KarplusString *ks = &b->strings[b->next_string_idx];
+    b->next_string_idx = (b->next_string_idx + 1) % BGM_NUM_STRINGS;
+
+    ks->delay_samples = delay;
+    ks->damping = damping;
+    ks->tone_blend = tone_blend;
+    ks->gain_l = gain * (1.0f - fmaxf(0.0f, pan));
+    ks->gain_r = gain * (1.0f + fminf(0.0f, pan));
+    ks->prev_out = 0.0f;
+    ks->write_idx = 0u;
+    ks->active = true;
+
+    /* 物理撥弦激發：融合絲竹撥片柔和瞬態與琴弦基頻弧度，避免電子白噪音刺耳感 */
+    uint32_t len = (uint32_t)delay + 2u;
+    float lp = 0.0f;
+    float lp2 = 0.0f;
+    for (uint32_t i = 0; i < len && i < BGM_KS_BUF_SIZE; ++i) {
+        float u = (float)i / (float)len;
+        /* 三角撥弦位移包絡（真實手指／義甲將琴弦拉開再釋放的物理波形） */
+        float pluck_shape = (u < 0.22f) ? (u / 0.22f) : ((1.0f - u) / 0.78f);
+        float n = rng_next_signed(&b->rng);
+        lp += brightness * (n - lp);
+        lp2 += brightness * (lp - lp2);
+        ks->buf[i] = pluck_shape * 0.58f + lp2 * 0.52f * (1.0f - 0.5f * u);
+    }
+}
+
+static void bgm_schedule_pluck(BgmSynth *b, uint32_t delay_samples, int midi_note,
+                               float brightness, float damping, float tone_blend,
+                               float gain, float pan) {
+    float hz = bgm_midi_to_hz(midi_note);
+    if (delay_samples == 0u) {
+        bgm_trigger_pluck_now(b, hz, brightness, damping, tone_blend, gain, pan);
+        return;
+    }
+    for (int i = 0; i < BGM_MAX_PLUCK_Q; ++i) {
+        if (!b->pluck_q[i].active) {
+            b->pluck_q[i].active = true;
+            b->pluck_q[i].delay_samples = delay_samples;
+            b->pluck_q[i].freq_hz = hz;
+            b->pluck_q[i].brightness = brightness;
+            b->pluck_q[i].damping = damping;
+            b->pluck_q[i].tone_blend = tone_blend;
+            b->pluck_q[i].gain = gain;
+            b->pluck_q[i].pan = pan;
+            return;
+        }
+    }
+}
+
+/* 古箏五聲刮奏（Glissando）：依序撥響 5 根五聲琴弦，呈現道地中國古箏流水拂弦韻味 */
+static void bgm_schedule_guzheng_gliss(BgmSynth *b, int base_midi, bool major_pent,
+                                       float gain, uint32_t spacing_samples) {
+    static const int k_minor_pent[5] = {0, 3, 5, 7, 10};
+    static const int k_major_pent[5] = {0, 2, 4, 7, 9};
+    const int *scale = major_pent ? k_major_pent : k_minor_pent;
+    for (int i = 0; i < 5; ++i) {
+        float pan = 0.15f + 0.08f * (float)i;
+        bgm_schedule_pluck(b, (uint32_t)i * spacing_samples,
+                           base_midi + scale[i],
+                           0.28f, 0.9968f, 0.42f,
+                           gain * (0.82f + 0.05f * (float)i), pan);
+    }
+}
+
+/* 琵琶武曲掃弦（3 弦快速齊掃，帶清脆木質共鳴） */
+static void bgm_schedule_pipa_strum(BgmSynth *b, int root_midi, float gain) {
+    const int offsets[3] = {0, 7, 12};
+    for (int i = 0; i < 3; ++i) {
+        bgm_schedule_pluck(b, (uint32_t)i * 680u, /* 間隔約 15ms 的真實手指掃弦 */
+                           root_midi + offsets[i],
+                           0.46f, 0.9942f, 0.34f,
+                           gain * (0.90f + 0.06f * (float)i), -0.32f);
+    }
+}
+
+static void bgm_strike_war_drum(BgmSynth *b, float gain, float pan, bool with_flam) {
+    if (with_flam) {
+        /* 雙槌擊：先敲一記輕裝飾槌，28ms 後主槌重擊 */
+        b->drum_active = true;
+        b->drum_time = 0.0f;
+        b->drum_f0 = 51.0f;
+        b->drum_gain = gain * 0.48f;
+        b->drum_pan = -pan * 0.7f - 0.15f;
+
+        b->flam_pending = true;
+        b->flam_delay = 1260u;
+        b->flam_gain = gain;
+        b->flam_pan = pan + 0.12f;
+    } else {
+        b->drum_active = true;
+        b->drum_time = 0.0f;
+        b->drum_f0 = 47.0f + rng_next_signed(&b->rng) * 1.8f;
+        b->drum_gain = gain;
+        b->drum_pan = pan;
+    }
+}
+
+static void bgm_switch_mode(BgmSynth *b, int new_mode) {
+    b->active_mode = new_mode;
+    b->master_fade_in = 0.15f;
+    b->flam_pending = false;
+    b->rim_active = false;
+    for (int i = 0; i < BGM_MAX_PLUCK_Q; ++i) {
+        b->pluck_q[i].active = false;
+    }
+    b->lead_env = 0.0f;
+    b->lead_target_env = 0.0f;
+
+    uint32_t total = (new_mode == 0) ? BGM_LEN_BATTLE : BGM_LEN_ENDING;
+    uint32_t step_len = (new_mode == 0) ? BGM_STEP_BATTLE :
+                        ((new_mode > 0) ? BGM_STEP_VICTORY : BGM_STEP_DEFEAT);
+    b->step_index = total - 1u;
+    b->step_sample = step_len;
+}
+
+static void bgm_reset_state(BgmSynth *b) {
+    float keep_intensity = b->target_intensity;
+    int keep_outcome = b->battle_outcome;
+    memset(b, 0, sizeof(*b));
+    b->initialized = true;
+    b->rng = 0x8F3D5B79u;
+    b->target_intensity = (keep_intensity > 0.1f) ? keep_intensity : 0.55f;
+    b->battle_outcome = keep_outcome;
+    b->intensity = 0.55f;
+    b->duck_gain = 1.0f;
+    b->bass_freq_cur = bgm_midi_to_hz(38);
+    b->bass_freq_target = b->bass_freq_cur;
+    b->lead_freq_cur = bgm_midi_to_hz(69);
+    b->lead_freq_target = b->lead_freq_cur;
+    b->lead_glide_rate = 0.0014f;
+    bgm_switch_mode(b, keep_outcome);
+}
+
+static void bgm_trigger_battle_step(BgmSynth *b, uint32_t step) {
+    uint32_t bar = (step >> 3) & 15u; /* 每小節 8 步（沉穩戰場八分律動） */
+    uint32_t sub = step & 7u;
+    uint32_t section = bar >> 2;
+    float inten = b->intensity;
+
+    int bass_midi = (int)k_battle_bass[bar];
+    b->bass_freq_target = bgm_midi_to_hz(bass_midi);
+    if (sub == 0u) {
+        b->bass_swell = 1.0f;
+    } else if (sub == 4u) {
+        b->bass_swell = 0.84f;
+    }
+
+    /* 1. 牛皮大建鼓戰陣節奏（大氣沉穩：重拍雙槌擊＋三國行軍副拍＋段落尾滾鼓） */
+    if (sub == 0u) {
+        bgm_strike_war_drum(b, 0.96f, 0.0f, (bar & 1u) == 0u);
+    } else if (sub == 3u && section >= 1u) {
+        bgm_strike_war_drum(b, 0.66f * (0.75f + 0.25f * inten), -0.25f, false);
+    } else if (sub == 4u && (bar & 1u) == 1u) {
+        bgm_strike_war_drum(b, 0.74f, 0.22f, false);
+    } else if (sub == 6u) {
+        bgm_strike_war_drum(b, 0.80f * (0.75f + 0.25f * inten), 0.18f, false);
+    } else if (((bar & 3u) == 3u) && (sub == 5u || sub == 7u)) {
+        bgm_strike_war_drum(b, 0.68f + 0.08f * (float)(sub - 4u), -0.28f, false);
+    }
+
+    /* 木製堂鼓鼓幫點綴（不密集連打，僅於切分處清脆敲擊鼓框） */
+    if (section >= 1u && (sub == 2u || (inten > 0.60f && sub == 7u))) {
+        b->rim_active = true;
+        b->rim_time = 0.0f;
+        b->rim_gain = (sub == 2u ? 0.42f : 0.30f) * (0.70f + 0.30f * inten);
+    }
+
+    /* 2. 蘇州大銅鑼（開篇與樂段高潮轟然開鑼）＋青銅編鐘 */
+    if (sub == 0u && (bar == 0u || bar == 4u || bar == 8u || bar == 12u)) {
+        b->gong_active = true;
+        b->gong_time = 0.0f;
+        b->gong_gain = (bar == 0u || bar == 8u) ? 0.88f : 0.65f;
+    }
+    if (sub == 0u && (bar == 8u || bar == 10u)) {
+        b->bell_active = true;
+        b->bell_time = 0.0f;
+        b->bell_freq = bgm_midi_to_hz(bass_midi + 36);
+        b->bell_gain = 0.42f;
+    }
+
+    /* 3. 古箏五聲刮奏與琵琶武曲掃弦（留有餘韻呼吸，絕不機械連打） */
+    if (sub == 0u && (bar == 0u || bar == 4u || bar == 8u || bar == 12u)) {
+        bgm_schedule_guzheng_gliss(b, bass_midi + 12, false, 0.38f, 1320u);
+    } else if (sub == 4u && (bar & 1u) == 0u) {
+        /* 古箏雙音散拂（根音＋純五度） */
+        bgm_schedule_pluck(b, 0u, bass_midi + 12, 0.26f, 0.9968f, 0.44f, 0.32f, 0.24f);
+        bgm_schedule_pluck(b, 950u, bass_midi + 19, 0.30f, 0.9965f, 0.42f, 0.34f, 0.32f);
+    }
+
+    if (section >= 1u && (sub == 0u || sub == 3u || sub == 6u)) {
+        if (sub == 0u && (bar & 1u) == 1u) {
+            bgm_schedule_pipa_strum(b, bass_midi + 12, 0.34f * (0.72f + 0.28f * inten));
+        } else if (sub == 3u || sub == 6u) {
+            int p_off = (sub == 3u) ? 19 : 24;
+            bgm_schedule_pluck(b, 0u, bass_midi + p_off,
+                               0.44f, 0.9945f, 0.35f,
+                               0.30f * (0.70f + 0.30f * inten), -0.30f);
+        }
+    }
+
+    /* 4. 二胡＋竹笛英雄主旋律 */
+    int8_t note = k_battle_lead[step];
+    b->lead_dizi_mix = (section >= 2u) ? 0.52f : ((section == 1u) ? 0.40f : 0.15f);
+    b->lead_glide_rate = 0.0014f;
+    if (note > 0) {
+        float hz = bgm_midi_to_hz((int)note);
+        if (b->lead_env < 0.06f) {
+            /* 起弓帶微幅下倚音滑入，呈現真實二胡按弦神韻 */
+            b->lead_freq_cur = hz * 0.975f;
+        }
+        b->lead_freq_target = hz;
+        b->lead_target_env = (section == 2u) ? 0.95f : 0.84f;
+        b->lead_note_age = 0.0f;
+    } else if (note == 0) {
+        b->lead_target_env = 0.0f;
+    }
+}
+
+static void bgm_trigger_victory_step(BgmSynth *b, uint32_t step) {
+    uint32_t bar = (step >> 3) & 7u;
+    uint32_t sub = step & 7u;
+
+    int bass_midi = (int)k_victory_bass[bar];
+    b->bass_freq_target = bgm_midi_to_hz(bass_midi);
+    if (sub == 0u || sub == 4u) {
+        b->bass_swell = (sub == 0u) ? 0.96f : 0.78f;
+    }
+
+    /* 慶典凱旋鼓樂＋金鑼編鐘齊鳴 */
+    if (sub == 0u) {
+        bgm_strike_war_drum(b, 0.88f, 0.0f, (bar & 1u) == 0u);
+        if ((bar & 1u) == 0u) {
+            b->bell_active = true;
+            b->bell_time = 0.0f;
+            b->bell_freq = bgm_midi_to_hz(bass_midi + 36);
+            b->bell_gain = 0.56f;
+        }
+        if (bar == 0u || bar == 4u) {
+            b->gong_active = true;
+            b->gong_time = 0.0f;
+            b->gong_gain = 0.78f;
+            /* 輝煌 D 宮大調五聲古箏流水刮奏 */
+            bgm_schedule_guzheng_gliss(b, bass_midi + 12, true, 0.42f, 1250u);
+        } else {
+            bgm_schedule_pipa_strum(b, bass_midi + 12, 0.36f);
+        }
+    } else if (sub == 4u) {
+        bgm_strike_war_drum(b, 0.62f, 0.20f, false);
+        bgm_schedule_pluck(b, 0u, bass_midi + 19, 0.32f, 0.9968f, 0.42f, 0.35f, 0.25f);
+        bgm_schedule_pluck(b, 1100u, bass_midi + 24, 0.34f, 0.9965f, 0.40f, 0.36f, -0.22f);
+    } else if (sub == 6u && (bar == 3u || bar == 7u)) {
+        bgm_strike_war_drum(b, 0.68f, -0.20f, false);
+    }
+
+    /* 清亮竹笛領奏＋二胡溫暖協奏破關凱歌 */
+    int8_t note = k_victory_lead[step];
+    b->lead_dizi_mix = 0.72f;
+    b->lead_glide_rate = 0.0024f;
+    if (note > 0) {
+        float hz = bgm_midi_to_hz((int)note);
+        if (b->lead_env < 0.06f) {
+            b->lead_freq_cur = hz * 0.985f;
+        }
+        b->lead_freq_target = hz;
+        b->lead_target_env = 0.92f;
+        b->lead_note_age = 0.0f;
+    } else if (note == 0) {
+        b->lead_target_env = 0.0f;
+    }
+}
+
+static void bgm_trigger_defeat_step(BgmSynth *b, uint32_t step) {
+    uint32_t bar = (step >> 3) & 7u;
+    uint32_t sub = step & 7u;
+
+    int bass_midi = (int)k_defeat_bass[bar];
+    b->bass_freq_target = bgm_midi_to_hz(bass_midi);
+    if (sub == 0u) {
+        b->bass_swell = 0.72f;
+    }
+
+    /* 孤寂殘鼓、低沉喪鑼與古琴深沉散音 */
+    if (sub == 0u) {
+        if ((bar & 1u) == 0u) {
+            bgm_strike_war_drum(b, 0.58f, 0.0f, false);
+        }
+        if (bar == 0u || bar == 4u) {
+            b->gong_active = true;
+            b->gong_time = 0.0f;
+            b->gong_gain = 0.52f;
+        }
+        /* 低沉古琴散音（D2/Bb1 等深厚絲弦共鳴） */
+        bgm_schedule_pluck(b, 0u, bass_midi + 12, 0.16f, 0.9978f, 0.58f, 0.38f, -0.18f);
+    } else if (sub == 4u) {
+        bgm_schedule_pluck(b, 0u, bass_midi + 19, 0.18f, 0.9975f, 0.55f, 0.30f, 0.22f);
+    }
+
+    /* 純獨奏悲愴二胡（關閉竹笛，拉長滑音與揉弦哭腔） */
+    int8_t note = k_defeat_lead[step];
+    b->lead_dizi_mix = 0.0f;
+    b->lead_glide_rate = 0.00075f; /* 約 75ms 深情悲嘆慢滑音 */
+    if (note > 0) {
+        float hz = bgm_midi_to_hz((int)note);
+        if (b->lead_env < 0.06f) {
+            b->lead_freq_cur = hz * 1.03f; /* 悲歌起音微幅上嘆滑落 */
+        }
+        b->lead_freq_target = hz;
+        b->lead_target_env = 0.86f;
+        b->lead_note_age = 0.0f;
+    } else if (note == 0) {
+        b->lead_target_env = 0.0f;
+    }
+}
+
+static void render_bgm_block(BgmSynth *b, const float *sfx_l, const float *sfx_r,
+                             float *out_l, float *out_r, uint32_t frames) {
+    if (!b->initialized) {
+        bgm_reset_state(b);
+    }
+    if (InterlockedCompareExchange(&b->restart_requested, 0, 1) == 1) {
+        bgm_reset_state(b);
+    }
+
+    /* 偵測勝負狀態切換：破關立刻切換「破關凱歌」、陣亡立刻切換「敗北悲歌」 */
+    int desired_mode = b->battle_outcome;
+    if (desired_mode != b->active_mode) {
+        bgm_switch_mode(b, desired_mode);
+    }
+
+    const float inv_sr = 1.0f / (float)AUDIO_SAMPLE_RATE;
+
+    /* 砍殺與炎爆大音效出現時微幅側鏈閃避，讓打擊感與配樂層次分明 */
+    float sfx_peak = 0.0f;
+    for (uint32_t i = 0; i < frames; ++i) {
+        float mag = fmaxf(fabsf(sfx_l[i]), fabsf(sfx_r[i]));
+        if (mag > sfx_peak) sfx_peak = mag;
+    }
+    float target_duck = (sfx_peak > 0.48f) ? clampf(1.08f - sfx_peak * 0.38f, 0.58f, 1.0f) : 1.0f;
+    float duck_rate = (target_duck < b->duck_gain) ? 0.16f : 0.04f;
+    b->duck_gain += (target_duck - b->duck_gain) * duck_rate;
+
+    float tgt_int = clampf(b->target_intensity, 0.35f, 1.0f);
+    b->intensity += (tgt_int - b->intensity) * 0.05f;
+
+    uint32_t step_len = (b->active_mode == 0) ? BGM_STEP_BATTLE :
+                        ((b->active_mode > 0) ? BGM_STEP_VICTORY : BGM_STEP_DEFEAT);
+    uint32_t total_steps = (b->active_mode == 0) ? BGM_LEN_BATTLE : BGM_LEN_ENDING;
+
+    for (uint32_t i = 0; i < frames; ++i) {
+        if (b->step_sample >= step_len) {
+            b->step_sample = 0u;
+            b->step_index = (b->step_index + 1u) % total_steps;
+            if (b->active_mode > 0) {
+                bgm_trigger_victory_step(b, b->step_index);
+            } else if (b->active_mode < 0) {
+                bgm_trigger_defeat_step(b, b->step_index);
+            } else {
+                bgm_trigger_battle_step(b, b->step_index);
+            }
+        }
+        b->step_sample++;
+
+        /* 處理雙槌擊（Flam）與古箏刮奏／琵琶掃弦微延遲排程 */
+        if (b->flam_pending) {
+            if (b->flam_delay == 0u) {
+                b->flam_pending = false;
+                bgm_strike_war_drum(b, b->flam_gain, b->flam_pan, false);
+            } else {
+                b->flam_delay--;
+            }
+        }
+        for (int q = 0; q < BGM_MAX_PLUCK_Q; ++q) {
+            if (b->pluck_q[q].active) {
+                if (b->pluck_q[q].delay_samples == 0u) {
+                    b->pluck_q[q].active = false;
+                    bgm_trigger_pluck_now(b, b->pluck_q[q].freq_hz,
+                                          b->pluck_q[q].brightness,
+                                          b->pluck_q[q].damping,
+                                          b->pluck_q[q].tone_blend,
+                                          b->pluck_q[q].gain,
+                                          b->pluck_q[q].pan);
+                } else {
+                    b->pluck_q[q].delay_samples--;
+                }
+            }
+        }
+
+        if (b->master_fade_in < 1.0f) {
+            b->master_fade_in = fminf(1.0f, b->master_fade_in + inv_sr * 1.6f);
+        }
+
+        float mix_l = 0.0f;
+        float mix_r = 0.0f;
+        float rev_send = 0.0f;
+
+        /* --- 1. 牛皮大建鼓（圓形鼓膜貝索非諧波模態＋木桶共鳴＋皮革槌擊） --- */
+        if (b->drum_active) {
+            float t = b->drum_time;
+            b->drum_time += inv_sr;
+            if (t > 0.85f) {
+                b->drum_active = false;
+            } else {
+                /* 真實牛皮鼓膜受擊張力微幅回落（僅由 1.45x 回落至 1.0x，非 808 電子雷射滑音） */
+                float f0 = b->drum_f0 * (1.0f + 0.46f * expf(-t * 34.0f));
+                b->drum_p0 += UI_AUDIO_TWO_PI * f0 * inv_sr;
+                b->drum_p1 += UI_AUDIO_TWO_PI * (f0 * 1.593f) * inv_sr;
+                b->drum_p2 += UI_AUDIO_TWO_PI * (f0 * 2.135f) * inv_sr;
+                b->drum_p3 += UI_AUDIO_TWO_PI * (f0 * 2.295f) * inv_sr;
+                if (b->drum_p0 > UI_AUDIO_TWO_PI) b->drum_p0 -= UI_AUDIO_TWO_PI;
+                if (b->drum_p1 > UI_AUDIO_TWO_PI) b->drum_p1 -= UI_AUDIO_TWO_PI;
+                if (b->drum_p2 > UI_AUDIO_TWO_PI) b->drum_p2 -= UI_AUDIO_TWO_PI;
+                if (b->drum_p3 > UI_AUDIO_TWO_PI) b->drum_p3 -= UI_AUDIO_TWO_PI;
+
+                float n = rng_next_signed(&b->rng);
+                float shell_bp = 0.0f, slap_bp = 0.0f;
+                /* 155 Hz 樟木鼓桶胸腔共鳴 + 380 Hz 氈槌擊皮瞬態 */
+                bgm_svf_step(&b->drum_shell_svf, n * expf(-t * 28.0f), 0.022f, 0.25f, NULL, &shell_bp);
+                bgm_svf_step(&b->drum_slap_svf,  n * expf(-t * 75.0f), 0.054f, 0.55f, NULL, &slap_bp);
+
+                float atk = clampf(t * 260.0f, 0.0f, 1.0f);
+                float membrane = 0.68f * sinf(b->drum_p0) * expf(-t * 4.5f)
+                               + 0.28f * sinf(b->drum_p1) * expf(-t * 9.5f)
+                               + 0.16f * sinf(b->drum_p2) * expf(-t * 15.0f)
+                               + 0.10f * sinf(b->drum_p3) * expf(-t * 20.0f);
+                float sig = (membrane + shell_bp * 0.65f + slap_bp * 0.50f) * atk * b->drum_gain * 0.50f;
+
+                mix_l += sig * (1.0f - fmaxf(0.0f, b->drum_pan));
+                mix_r += sig * (1.0f + fminf(0.0f, b->drum_pan));
+                rev_send += sig * 0.24f;
+            }
+        }
+
+        /* 木製堂鼓鼓幫（純脈衝激發雙高 Q 值硬木共鳴腔，無正弦電子嗶聲） */
+        if (b->rim_active) {
+            float t = b->rim_time;
+            b->rim_time += inv_sr;
+            if (t > 0.065f) {
+                b->rim_active = false;
+            } else {
+                float impulse = (t < 0.0022f) ? (rng_next_signed(&b->rng) * (1.0f - t / 0.0022f)) : 0.0f;
+                float w1 = 0.0f, w2 = 0.0f;
+                bgm_svf_step(&b->rim_svf1, impulse, 0.088f, 0.08f, NULL, &w1); /* ~620 Hz 硬木腔 */
+                bgm_svf_step(&b->rim_svf2, impulse, 0.165f, 0.07f, NULL, &w2); /* ~1160 Hz 鼓框脆響 */
+                float rim = (w1 * 0.55f + w2 * 0.45f) * b->rim_gain * 0.45f;
+                mix_l += rim * 0.85f;
+                mix_r += rim * 1.15f;
+                rev_send += rim * 0.28f;
+            }
+        }
+
+        /* --- 2. 蘇州大銅鑼（開鑼延遲金屬氣浪湧現）與青銅編鐘 --- */
+        if (b->gong_active) {
+            float t = b->gong_time;
+            b->gong_time += inv_sr;
+            if (t > 3.2f) {
+                b->gong_active = false;
+            } else {
+                /* 大鑼受擊後微幅音高上揚與非諧波青銅震盪 */
+                float bend = 1.0f - 0.025f * expf(-t * 7.0f);
+                b->gong_p0 += UI_AUDIO_TWO_PI * (96.0f * bend) * inv_sr;
+                b->gong_p1 += UI_AUDIO_TWO_PI * (141.5f * bend) * inv_sr;
+                b->gong_p2 += UI_AUDIO_TWO_PI * (213.8f * bend) * inv_sr;
+                b->gong_p3 += UI_AUDIO_TWO_PI * (319.2f * bend) * inv_sr;
+
+                float bronze_core = 0.48f * sinf(b->gong_p0) * expf(-t * 0.95f)
+                                  + 0.34f * sinf(b->gong_p1) * expf(-t * 1.25f)
+                                  + 0.22f * sinf(b->gong_p2) * expf(-t * 1.75f)
+                                  + 0.15f * sinf(b->gong_p3) * expf(-t * 2.40f);
+
+                /* 大銅鑼標誌性的「開鑼」氣浪：敲擊後 0.22 秒中高頻泛音如波濤般湧現 */
+                float bloom_env = clampf(t / 0.22f, 0.05f, 1.0f) * expf(-t * 1.35f);
+                float gn = rng_next_signed(&b->rng) + bronze_core * 0.8f;
+                float wash_bp = 0.0f;
+                bgm_svf_step(&b->gong_wash_svf, gn, 0.14f + 0.08f * bloom_env, 0.32f, NULL, &wash_bp);
+
+                float gong = (bronze_core * 0.36f + wash_bp * bloom_env * 0.38f) * b->gong_gain * 0.46f;
+                mix_l += gong * 1.06f;
+                mix_r += gong * 0.94f;
+                rev_send += gong * 0.55f;
+            }
+        }
+
+        if (b->bell_active) {
+            float t = b->bell_time;
+            b->bell_time += inv_sr;
+            if (t > 2.2f) {
+                b->bell_active = false;
+            } else {
+                float f = b->bell_freq;
+                b->bell_p1 += UI_AUDIO_TWO_PI * f * inv_sr;
+                b->bell_p2 += UI_AUDIO_TWO_PI * (f * 2.014f) * inv_sr;
+                b->bell_p3 += UI_AUDIO_TWO_PI * (f * 2.982f) * inv_sr;
+                b->bell_p4 += UI_AUDIO_TWO_PI * (f * 4.165f) * inv_sr;
+
+                float atk = clampf(t * 320.0f, 0.0f, 1.0f);
+                float bell = (0.55f * sinf(b->bell_p1) * expf(-t * 1.5f)
+                            + 0.30f * sinf(b->bell_p2) * expf(-t * 2.8f)
+                            + 0.16f * sinf(b->bell_p3) * expf(-t * 4.8f)
+                            + 0.10f * sinf(b->bell_p4) * expf(-t * 8.0f)) * atk * b->bell_gain * 0.26f;
+                mix_l += bell * 0.92f;
+                mix_r += bell * 1.08f;
+                rev_send += bell * 0.52f;
+            }
+        }
+
+        /* --- 3. 低音大提琴群與古銅角（純帶限低次諧波＋二階木腔濾波，零電子鋸齒毛刺） --- */
+        b->bass_freq_cur += (b->bass_freq_target - b->bass_freq_cur) * 0.0012f;
+        b->bass_swell = fmaxf(0.42f, b->bass_swell - inv_sr * 0.42f);
+        float bass_tgt = (0.54f + 0.28f * b->intensity) * b->bass_swell;
+        b->bass_env += (bass_tgt - b->bass_env) * 0.0018f;
+
+        b->bass_drift_phase += UI_AUDIO_TWO_PI * 0.42f * inv_sr;
+        if (b->bass_drift_phase > UI_AUDIO_TWO_PI) b->bass_drift_phase -= UI_AUDIO_TWO_PI;
+        float drift = 1.0f + 0.0025f * sinf(b->bass_drift_phase);
+
+        float bf = b->bass_freq_cur;
+        b->bass_p_sub   += UI_AUDIO_TWO_PI * (bf * 0.5f) * inv_sr;
+        b->bass_p_root1 += UI_AUDIO_TWO_PI * bf * inv_sr;
+        b->bass_p_root2 += UI_AUDIO_TWO_PI * (bf * 1.0038f * drift) * inv_sr;
+        b->bass_p_fifth += UI_AUDIO_TWO_PI * (bf * 1.4983f) * inv_sr;
+        if (b->bass_p_sub > UI_AUDIO_TWO_PI)   b->bass_p_sub -= UI_AUDIO_TWO_PI;
+        if (b->bass_p_root1 > UI_AUDIO_TWO_PI) b->bass_p_root1 -= UI_AUDIO_TWO_PI;
+        if (b->bass_p_root2 > UI_AUDIO_TWO_PI) b->bass_p_root2 -= UI_AUDIO_TWO_PI;
+        if (b->bass_p_fifth > UI_AUDIO_TWO_PI) b->bass_p_fifth -= UI_AUDIO_TWO_PI;
+
+        /* 僅疊加 1~4 次溫暖原聲泛音，模擬大提琴群擦弦與古銅角圓潤共鳴 */
+        float p1 = b->bass_p_root1;
+        float p2 = b->bass_p_root2;
+        float cello1 = sinf(p1) + 0.58f * sinf(2.0f * p1) + 0.30f * sinf(3.0f * p1) + 0.14f * sinf(4.0f * p1);
+        float cello2 = sinf(p2) + 0.54f * sinf(2.0f * p2) + 0.28f * sinf(3.0f * p2);
+        float horn5  = sinf(b->bass_p_fifth) + 0.42f * sinf(2.0f * b->bass_p_fifth);
+        float raw_bass = 0.38f * sinf(b->bass_p_sub) + 0.32f * cello1 + 0.28f * cello2 + 0.22f * horn5;
+
+        float bass_lp = 0.0f, bass_bp = 0.0f;
+        float svf_f = 0.022f + 0.032f * b->bass_env; /* ~155 Hz ~ 380 Hz 隨弓壓自然呼吸 */
+        bgm_svf_step(&b->bass_body_svf, raw_bass, svf_f, 0.55f, &bass_lp, &bass_bp);
+        float bass_sig = (bass_lp * 0.78f + bass_bp * 0.28f) * b->bass_env * 0.24f;
+        mix_l += bass_sig * 1.05f;
+        mix_r += bass_sig * 0.95f;
+        rev_send += bass_sig * 0.30f;
+
+        /* --- 4. 六複音古箏／琵琶／古琴波導群＋桐木共鳴箱 --- */
+        float str_l = 0.0f;
+        float str_r = 0.0f;
+        for (int s = 0; s < BGM_NUM_STRINGS; ++s) {
+            KarplusString *ks = &b->strings[s];
+            if (!ks->active) continue;
+
+            float read_pos = (float)ks->write_idx - ks->delay_samples;
+            while (read_pos < 0.0f) read_pos += (float)BGM_KS_BUF_SIZE;
+            uint32_t idx0 = ((uint32_t)read_pos) % BGM_KS_BUF_SIZE;
+            uint32_t idx1 = (idx0 + 1u) % BGM_KS_BUF_SIZE;
+            float frac = read_pos - floorf(read_pos);
+
+            float delayed = ks->buf[idx0] + (ks->buf[idx1] - ks->buf[idx0]) * frac;
+            float filtered = ((1.0f - ks->tone_blend) * delayed + ks->tone_blend * ks->prev_out) * ks->damping;
+            ks->prev_out = delayed;
+            ks->buf[ks->write_idx] = filtered;
+            ks->write_idx = (ks->write_idx + 1u) % BGM_KS_BUF_SIZE;
+
+            if (fabsf(filtered) < 1e-5f && fabsf(delayed) < 1e-5f) {
+                ks->active = false;
+            }
+            str_l += delayed * ks->gain_l;
+            str_r += delayed * ks->gain_r;
+        }
+        /* 古箏／琵琶桐木音箱雙峰共鳴（增添真實木質琴腹厚度） */
+        float z_mono = (str_l + str_r) * 0.5f;
+        float box_low = 0.0f, box_mid = 0.0f;
+        bgm_svf_step(&b->zither_box_low, z_mono, 0.044f, 0.35f, NULL, &box_low); /* ~310 Hz */
+        bgm_svf_step(&b->zither_box_mid, z_mono, 0.122f, 0.40f, NULL, &box_mid); /* ~860 Hz */
+        float wood_body = (box_low * 0.35f + box_mid * 0.30f);
+        mix_l += (str_l * 0.72f + wood_body) * 0.42f;
+        mix_r += (str_r * 0.72f + wood_body) * 0.42f;
+        rev_send += (z_mono + wood_body) * 0.34f;
+
+        /* --- 5. 紫檀蟒皮二胡與竹笛主奏（木腔三峰鼻音共鳴＋笛膜氣音＋滑音壓揉） --- */
+        b->lead_freq_cur += (b->lead_freq_target - b->lead_freq_cur) * b->lead_glide_rate;
+        /* 真實運弓／吹奏漸強包絡（約 45ms 柔和起弓，徹底消除電子琴鍵開關感） */
+        float atk_rate = (b->lead_target_env > b->lead_env) ? 0.0016f : 0.0009f;
+        b->lead_env += (b->lead_target_env - b->lead_env) * atk_rate;
+        b->lead_note_age += inv_sr;
+
+        if (b->lead_env > 0.002f) {
+            float vib_hz = (b->active_mode < 0) ? 4.6f : 5.3f;
+            b->lead_vib_phase += UI_AUDIO_TWO_PI * vib_hz * inv_sr;
+            if (b->lead_vib_phase > UI_AUDIO_TWO_PI) b->lead_vib_phase -= UI_AUDIO_TWO_PI;
+            float vib_depth = clampf((b->lead_note_age - 0.14f) * 2.6f, 0.0f, 1.0f);
+            float vib_amt = (b->active_mode < 0) ? 0.015f : 0.0095f; /* 悲歌加深二胡壓揉哭腔 */
+            float vib = sinf(b->lead_vib_phase) * vib_depth;
+
+            float lf = b->lead_freq_cur * (1.0f + vib_amt * vib);
+            b->lead_phase += lf * inv_sr;
+            if (b->lead_phase >= 1.0f) b->lead_phase -= 1.0f;
+
+            /* (A) 二胡物理擦弦波（平滑非對稱 Helmholtz 弓弦黏滯釋放波，無硬切鋸齒） */
+            float ph = b->lead_phase * UI_AUDIO_TWO_PI;
+            float helmholtz = sinf(ph + 0.48f * sinf(ph)) + 0.28f * sinf(3.0f * ph) + 0.14f * sinf(5.0f * ph);
+            /* 通過紫檀琴筒與蟒皮三組聲學共振峰（610Hz 腔體 + 1260Hz 二胡鼻音核心 + 2550Hz 蟒皮泛音） */
+            float f1_bp = 0.0f, f2_bp = 0.0f, f3_bp = 0.0f, f3_lp = 0.0f;
+            bgm_svf_step(&b->erhu_f1, helmholtz, 0.086f, 0.28f, NULL, &f1_bp);
+            bgm_svf_step(&b->erhu_f2, helmholtz, 0.178f, 0.20f, NULL, &f2_bp);
+            bgm_svf_step(&b->erhu_f3, helmholtz, 0.355f, 0.32f, &f3_lp, &f3_bp);
+            float erhu_voice = f1_bp * 0.42f + f2_bp * 0.72f + f3_bp * 0.28f + f3_lp * 0.14f;
+
+            /* (B) 竹笛聲學模型（圓潤竹管基頻＋八度泛音＋吹口吐音氣流＋笛膜微振光澤） */
+            float dizi_voice = 0.0f;
+            if (b->lead_dizi_mix > 0.01f) {
+                b->lead_dizi_phase += UI_AUDIO_TWO_PI * (lf * 1.0015f) * inv_sr;
+                if (b->lead_dizi_phase > UI_AUDIO_TWO_PI) b->lead_dizi_phase -= UI_AUDIO_TWO_PI;
+                float dp = b->lead_dizi_phase;
+                float tube = 0.72f * sinf(dp) + 0.36f * sinf(2.0f * dp) + 0.14f * sinf(3.0f * dp);
+
+                float air_n = rng_next_signed(&b->rng);
+                float chiff_bp = 0.0f, dimo_bp = 0.0f;
+                /* 吐音瞬間竹笛吹口氣音（Chiff）與笛膜 2950 Hz 共振 */
+                bgm_svf_step(&b->dizi_chiff_svf, air_n, 0.275f, 0.38f, NULL, &chiff_bp);
+                bgm_svf_step(&b->dizi_dimo_svf, tube + air_n * 0.12f, 0.410f, 0.24f, NULL, &dimo_bp);
+                float chiff_env = expf(-b->lead_note_age * 24.0f) * 0.32f + 0.055f;
+                dizi_voice = tube * 0.68f + dimo_bp * 0.24f + chiff_bp * chiff_env;
+            }
+
+            float dm = b->lead_dizi_mix;
+            float combined_lead = erhu_voice * (1.0f - 0.55f * dm) + dizi_voice * dm;
+            /* 運弓力度隨揉弦自然起伏 */
+            float bow_swell = b->lead_env * (0.92f + 0.12f * vib);
+            float lead_sig = combined_lead * bow_swell * 0.24f;
+
+            mix_l += lead_sig * 0.94f;
+            mix_r += lead_sig * 1.06f;
+            rev_send += lead_sig * 0.54f;
+        }
+
+        /* --- 6. 虎牢關朔風環境底景（敗北悲歌時風聲稍加嗚咽蒼涼） --- */
+        b->wind_phase += 0.19f * inv_sr;
+        if (b->wind_phase > UI_AUDIO_TWO_PI) b->wind_phase -= UI_AUDIO_TWO_PI;
+        float wn = rng_next_signed(&b->rng);
+        float wind_bp = 0.0f;
+        float w_freq = 0.038f + 0.018f * sinf(b->wind_phase);
+        bgm_svf_step(&b->wind_svf, wn, w_freq, 0.30f, NULL, &wind_bp);
+        float wind_lvl = (b->active_mode < 0) ? 0.075f : 0.032f;
+        mix_l += wind_bp * wind_lvl;
+        mix_r += wind_bp * wind_lvl * 0.78f;
+
+        /* --- 7. 立體聲峽谷大堂殘響（賦予國樂團真實遼闊空間感） --- */
+        float o0 = b->comb0[b->c_idx0];
+        b->c_store0 = o0 * 0.60f + b->c_store0 * 0.40f;
+        b->comb0[b->c_idx0] = rev_send + b->c_store0 * 0.79f;
+        if (++b->c_idx0 >= BGM_COMB_0_LEN) b->c_idx0 = 0u;
+
+        float o1 = b->comb1[b->c_idx1];
+        b->c_store1 = o1 * 0.60f + b->c_store1 * 0.40f;
+        b->comb1[b->c_idx1] = rev_send + b->c_store1 * 0.78f;
+        if (++b->c_idx1 >= BGM_COMB_1_LEN) b->c_idx1 = 0u;
+
+        float o2 = b->comb2[b->c_idx2];
+        b->c_store2 = o2 * 0.60f + b->c_store2 * 0.40f;
+        b->comb2[b->c_idx2] = rev_send + b->c_store2 * 0.77f;
+        if (++b->c_idx2 >= BGM_COMB_2_LEN) b->c_idx2 = 0u;
+
+        float o3 = b->comb3[b->c_idx3];
+        b->c_store3 = o3 * 0.60f + b->c_store3 * 0.40f;
+        b->comb3[b->c_idx3] = rev_send + b->c_store3 * 0.76f;
+        if (++b->c_idx3 >= BGM_COMB_3_LEN) b->c_idx3 = 0u;
+
+        float rev_l = (o0 + o2 + 0.35f * o1) * 0.34f;
+        float rev_r = (o1 + o3 + 0.35f * o2) * 0.34f;
+
+        float buf_ap0_l = b->ap0_l[b->ap_idx0];
+        float buf_ap0_r = b->ap0_r[b->ap_idx0];
+        b->ap0_l[b->ap_idx0] = rev_l + buf_ap0_l * 0.5f;
+        b->ap0_r[b->ap_idx0] = rev_r + buf_ap0_r * 0.5f;
+        rev_l = buf_ap0_l - rev_l * 0.5f;
+        rev_r = buf_ap0_r - rev_r * 0.5f;
+        if (++b->ap_idx0 >= BGM_AP_0_LEN) b->ap_idx0 = 0u;
+
+        float buf_ap1_l = b->ap1_l[b->ap_idx1];
+        float buf_ap1_r = b->ap1_r[b->ap_idx1];
+        b->ap1_l[b->ap_idx1] = rev_l + buf_ap1_l * 0.5f;
+        b->ap1_r[b->ap_idx1] = rev_r + buf_ap1_r * 0.5f;
+        rev_l = buf_ap1_l - rev_l * 0.5f;
+        rev_r = buf_ap1_r - rev_r * 0.5f;
+        if (++b->ap_idx1 >= BGM_AP_1_LEN) b->ap_idx1 = 0u;
+
+        float bgm_gain = 0.84f * b->duck_gain * b->master_fade_in;
+        out_l[i] = (mix_l + rev_l * 0.48f) * bgm_gain;
+        out_r[i] = (mix_r + rev_r * 0.48f) * bgm_gain;
+    }
+}
+
 static void mix_audio_block(AudioMixer *m, int16_t *out_stereo, uint32_t frames) {
     float accum_l[AUDIO_BLOCK_FRAMES];
     float accum_r[AUDIO_BLOCK_FRAMES];
+    float bgm_l[AUDIO_BLOCK_FRAMES];
+    float bgm_r[AUDIO_BLOCK_FRAMES];
 
     memset(accum_l, 0, sizeof(accum_l));
     memset(accum_r, 0, sizeof(accum_r));
@@ -437,9 +1384,11 @@ static void mix_audio_block(AudioMixer *m, int16_t *out_stereo, uint32_t frames)
     }
     LeaveCriticalSection(&m->lock);
 
+    render_bgm_block(&g_bgm, accum_l, accum_r, bgm_l, bgm_r, frames);
+
     for (uint32_t i = 0; i < frames; ++i) {
-        out_stereo[i * 2]     = float_to_pcm16(soft_clip(accum_l[i] * 0.85f));
-        out_stereo[i * 2 + 1] = float_to_pcm16(soft_clip(accum_r[i] * 0.85f));
+        out_stereo[i * 2]     = float_to_pcm16(soft_clip((accum_l[i] + bgm_l[i]) * 0.86f));
+        out_stereo[i * 2 + 1] = float_to_pcm16(soft_clip((accum_r[i] + bgm_r[i]) * 0.86f));
     }
 }
 
@@ -470,6 +1419,7 @@ static void init_audio_mixer(void) {
     }
 
     memset(&g_mixer, 0, sizeof(g_mixer));
+    bgm_reset_state(&g_bgm);
     g_mixer.rng = 0xC0FFEE42u;
     InitializeCriticalSection(&g_mixer.lock);
     g_mixer.lock_ready = true;
@@ -1782,10 +2732,26 @@ void ui_audio_update(const GameState *state, float dt) {
     }
     g_hud_anim.mode_flash = fmaxf(0.0f, g_hud_anim.mode_flash - step * 2.8f);
 
-    /* 重新開始對戰時同步歸零統計與結算畫面 */
+    /* 重新開始對戰時同步歸零統計與結算畫面，並重啟戰場配樂開篇雷鼓 */
     if (state->combat.kill_count == 0u && state->combat.combo_count == 0u && state->elapsed_time < 0.25f) {
+        if (g_hud_anim.end_overlay_alpha > 0.05f || g_hud_anim.max_combo > 0u) {
+            InterlockedExchange(&g_bgm.restart_requested, 1);
+        }
         g_hud_anim.max_combo = 0u;
         g_hud_anim.end_overlay_alpha = 0.0f;
+    }
+
+    /* 動態更新古戰場史詩配樂的激戰強度與勝負情緒轉折 */
+    {
+        bool defeated = (state->player.hp <= 0.0f);
+        bool victorious = (!defeated && state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS);
+        g_bgm.battle_outcome = defeated ? -1 : (victorious ? 1 : 0);
+
+        float combo_boost = clampf((float)state->combat.combo_count / 45.0f, 0.0f, 0.35f);
+        float action_boost = (state->player.action == PLAYER_ULTIMATE_INFERNO) ? 0.30f :
+                             ((state->player.action >= PLAYER_ATTACK_1) ? 0.16f : 0.0f);
+        float crowd_boost = clampf((float)state->active_enemy_count / 180.0f, 0.0f, 0.15f);
+        g_bgm.target_intensity = clampf(0.48f + combo_boost + action_boost + crowd_boost, 0.38f, 1.0f);
     }
 
     /* 連擊數增加時觸發彈性放大跳動動畫與金光爆閃 */
