@@ -310,13 +310,14 @@ void engine_run(GameState *state) {
             /* combat_update applies time_scale internally while keeping hitstop/cinematics on real dt */
             combat_update(state, fixed_dt);
 
-            /* 勝負成立的當幀就暫停戰鬥 HUD，避免結算先閃現。 */
+            /* 勝負成立的當幀就暫停戰鬥 HUD，避免結算先閃現；傳 dt=0 讓勝敗專屬配樂於過場動畫首幀立即奏響。 */
             if (battle_ended(state)) {
                 if (film_finished) {
                     ui_audio_update(state, fixed_dt);
                     results_visible = true;
                 } else {
                     ending_seconds += fixed_dt;
+                    ui_audio_update(state, 0.0f);
                 }
             } else {
                 update_back_tracking_camera(state, fixed_dt);

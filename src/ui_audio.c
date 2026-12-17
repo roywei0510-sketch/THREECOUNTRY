@@ -624,8 +624,8 @@ static const int8_t k_defeat_bass[8] = {
 };
 
 static const int8_t k_defeat_lead[64] = {
-    /* Bar 1-2: 孤鑼殘鼓後二胡哽咽滑音切入 A4 -> Bb4 -> A4 --- | F4 -> E4 -> D4 --- */
-     0,  0, 69, -1, 70, 69, -1, -1,   65, -1, 64, -1, 62, -1, -1,  0,
+    /* Bar 1-2: 孤鑼殘鼓與二胡悲鳴於跪地動畫首拍即刻切入 A4 -> Bb4 -> A4 --- | F4 -> E4 -> D4 --- */
+     0, 69, -1, -1, 70, 69, -1, -1,   65, -1, 64, -1, 62, -1, -1,  0,
     /* Bar 3-4: C->Dm: G4 --- F4 - E4 | F4 --- A4 --- */
     67, -1, -1, 65, 64, -1, 60, -1,   62, -1, 65, -1, 69, -1, -1,  0,
     /* Bar 5-6: Gm->Bb: D5(泣血高音) --- Bb4 - A4 | G4 --- F4 - D4 */
@@ -743,7 +743,7 @@ static void bgm_strike_war_drum(BgmSynth *b, float gain, float pan, bool with_fl
 
 static void bgm_switch_mode(BgmSynth *b, int new_mode) {
     b->active_mode = new_mode;
-    b->master_fade_in = 0.15f;
+    b->master_fade_in = (new_mode != 0) ? 0.65f : 0.15f;
     b->flam_pending = false;
     b->rim_active = false;
     for (int i = 0; i < BGM_MAX_PLUCK_Q; ++i) {
@@ -981,7 +981,8 @@ static void render_bgm_block(BgmSynth *b, const float *sfx_l, const float *sfx_r
         float mag = fmaxf(fabsf(sfx_l[i]), fabsf(sfx_r[i]));
         if (mag > sfx_peak) sfx_peak = mag;
     }
-    float target_duck = (sfx_peak > 0.48f) ? clampf(1.08f - sfx_peak * 0.38f, 0.58f, 1.0f) : 1.0f;
+    float min_duck = (b->active_mode != 0) ? 0.86f : 0.58f;
+    float target_duck = (sfx_peak > 0.48f) ? clampf(1.08f - sfx_peak * 0.38f, min_duck, 1.0f) : 1.0f;
     float duck_rate = (target_duck < b->duck_gain) ? 0.16f : 0.04f;
     b->duck_gain += (target_duck - b->duck_gain) * duck_rate;
 
@@ -2733,19 +2734,26 @@ void ui_audio_update(const GameState *state, float dt) {
     g_hud_anim.mode_flash = fmaxf(0.0f, g_hud_anim.mode_flash - step * 2.8f);
 
     /* 重新開始對戰時同步歸零統計與結算畫面，並重啟戰場配樂開篇雷鼓 */
-    if (state->combat.kill_count == 0u && state->combat.combo_count == 0u && state->elapsed_time < 0.25f) {
-        if (g_hud_anim.end_overlay_alpha > 0.05f || g_hud_anim.max_combo > 0u) {
+    bool defeated = (state->player.hp <= 0.0f);
+    bool victorious = (!defeated && state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS);
+    if (!defeated && !victorious &&
+        state->combat.kill_count == 0u && state->combat.combo_count == 0u && state->elapsed_time < 0.25f) {
+        if (g_hud_anim.end_overlay_alpha > 0.05f || g_hud_anim.max_combo > 0u || g_bgm.battle_outcome != 0) {
             InterlockedExchange(&g_bgm.restart_requested, 1);
         }
         g_hud_anim.max_combo = 0u;
         g_hud_anim.end_overlay_alpha = 0.0f;
     }
 
-    /* 動態更新古戰場史詩配樂的激戰強度與勝負情緒轉折 */
+    /* 動態更新古戰場史詩配樂的激戰強度與勝負情緒轉折（過場動畫首幀即喚醒混音器切換樂章） */
     {
-        bool defeated = (state->player.hp <= 0.0f);
-        bool victorious = (!defeated && state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS);
-        g_bgm.battle_outcome = defeated ? -1 : (victorious ? 1 : 0);
+        int new_outcome = defeated ? -1 : (victorious ? 1 : 0);
+        if (new_outcome != g_bgm.battle_outcome) {
+            g_bgm.battle_outcome = new_outcome;
+            if (g_mixer.wake_event) {
+                SetEvent(g_mixer.wake_event);
+            }
+        }
 
         float combo_boost = clampf((float)state->combat.combo_count / 45.0f, 0.0f, 0.35f);
         float action_boost = (state->player.action == PLAYER_ULTIMATE_INFERNO) ? 0.30f :
