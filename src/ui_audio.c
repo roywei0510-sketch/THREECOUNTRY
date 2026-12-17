@@ -1536,8 +1536,19 @@ typedef enum {
     HUD_TEX_DEFEAT_SUB,      /* 呂布戰死虎牢關 */
     HUD_TEX_MAX_COMBO_LABEL, /* 最高連擊 */
     HUD_TEX_BTN_RESTART,     /* 重新開始 */
+    HUD_TEX_BTN_DIFF,        /* 切換難度 */
     HUD_TEX_BTN_QUIT,        /* 離開遊戲 */
     HUD_TEX_END_HINT,        /* 點擊按鈕或按 R 鍵返回開局 */
+    HUD_TEX_DIFF_MENU_TITLE, /* 選擇戰場難度 */
+    HUD_TEX_DIFF_MENU_HINT,  /* 點擊卡片或按 1-4 鍵開戰（戰中按 F3 切換難度） */
+    HUD_TEX_DIFF_EASY,       /* 簡單 */
+    HUD_TEX_DIFF_NORMAL,     /* 一般 */
+    HUD_TEX_DIFF_HARD,       /* 困難 */
+    HUD_TEX_DIFF_HELL,       /* 地獄 */
+    HUD_TEX_DIFF_DESC_EASY,  /* [1] 目標 150｜兵血 140｜兵攻 4.5｜無雙極快 */
+    HUD_TEX_DIFF_DESC_NORMAL,/* [2] 目標 300｜兵血 220｜兵攻 8.0｜無雙標準 */
+    HUD_TEX_DIFF_DESC_HARD,  /* [3] 目標 450｜兵血 320｜兵攻 13｜無雙較慢 */
+    HUD_TEX_DIFF_DESC_HELL,  /* [4] 目標 600｜兵血 450｜兵攻 20｜無雙極慢 */
     HUD_TEX_DIGIT_0,
     HUD_TEX_DIGIT_1,
     HUD_TEX_DIGIT_2,
@@ -1858,8 +1869,19 @@ static void init_hud_textures(void) {
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DEFEAT_SUB],      hdc, L"\x5442\x5E03\x6230\x6B7B\x864E\x7262\x95DC", 34, FW_BOLD, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_MAX_COMBO_LABEL], hdc, L"\x6700\x9AD8\x9023\x64CA", 28, FW_BOLD, 2, false);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_RESTART],     hdc, L"\x91CD\x65B0\x958B\x59CB", 32, FW_HEAVY, 2, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_DIFF],        hdc, L"\x5207\x63DB\x96E3\x5EA6", 32, FW_HEAVY, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_BTN_QUIT],        hdc, L"\x96E2\x958B\x904A\x6232", 32, FW_HEAVY, 2, true);
     bake_gdi_text_texture(&g_hud_tex[HUD_TEX_END_HINT],        hdc, L"\x9EDE\x64CA\x6309\x9215\x6216\x6309 R \x9375\x8FD4\x56DE\x958B\x5C40", 22, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_MENU_TITLE], hdc, L"\x9078\x64C7\x6230\x5834\x96E3\x5EA6", 40, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_MENU_HINT],  hdc, L"\x9EDE\x64CA\x5361\x7247\x6216\x6309 1-4 \x9375\x958B\x6230\xFF08\x6230\x4E2D\x6309 F3 \x5207\x63DB\x96E3\x5EA6\xFF09", 22, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_EASY],       hdc, L"\x7C21\x55AE", 46, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_NORMAL],     hdc, L"\x4E00\x822C", 46, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_HARD],       hdc, L"\x56F0\x96E3", 46, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_HELL],       hdc, L"\x5730\x7344", 46, FW_HEAVY, 3, true);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_DESC_EASY],  hdc, L"[1] \x76EE\x6A19 150\xFF5C\x5175\x8840 140\xFF5C\x5175\x653B 4.5\xFF5C\x7121\x96D9\x6975\x5FEB", 19, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_DESC_NORMAL],hdc, L"[2] \x76EE\x6A19 300\xFF5C\x5175\x8840 220\xFF5C\x5175\x653B 8.0\xFF5C\x7121\x96D9\x6A19\x6E96", 19, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_DESC_HARD],  hdc, L"[3] \x76EE\x6A19 450\xFF5C\x5175\x8840 320\xFF5C\x5175\x653B 13\xFF5C\x7121\x96D9\x8F03\x6162", 19, FW_BOLD, 2, false);
+    bake_gdi_text_texture(&g_hud_tex[HUD_TEX_DIFF_DESC_HELL],  hdc, L"[4] \x76EE\x6A19 600\xFF5C\x5175\x8840 450\xFF5C\x5175\x653B 20\xFF5C\x7121\x96D9\x6975\x6162", 19, FW_BOLD, 2, false);
 
     for (int d = 0; d < 10; ++d) {
         wchar_t digit_str[2];
@@ -2112,12 +2134,43 @@ static void draw_hud_number(
     }
 }
 
+static HudTexId difficulty_name_tex(DifficultyLevel level) {
+    switch (level) {
+        case DIFFICULTY_EASY:   return HUD_TEX_DIFF_EASY;
+        case DIFFICULTY_NORMAL: return HUD_TEX_DIFF_NORMAL;
+        case DIFFICULTY_HARD:   return HUD_TEX_DIFF_HARD;
+        case DIFFICULTY_HELL:   return HUD_TEX_DIFF_HELL;
+        default:                return HUD_TEX_DIFF_NORMAL;
+    }
+}
+
+static HudTexId difficulty_desc_tex(DifficultyLevel level) {
+    switch (level) {
+        case DIFFICULTY_EASY:   return HUD_TEX_DIFF_DESC_EASY;
+        case DIFFICULTY_NORMAL: return HUD_TEX_DIFF_DESC_NORMAL;
+        case DIFFICULTY_HARD:   return HUD_TEX_DIFF_DESC_HARD;
+        case DIFFICULTY_HELL:   return HUD_TEX_DIFF_DESC_HELL;
+        default:                return HUD_TEX_DIFF_DESC_NORMAL;
+    }
+}
+
+static void difficulty_accent_color(DifficultyLevel level, float *r, float *g, float *b) {
+    switch (level) {
+        case DIFFICULTY_EASY:   *r = 0.42f; *g = 0.90f; *b = 0.56f; break;
+        case DIFFICULTY_NORMAL: *r = 1.00f; *g = 0.84f; *b = 0.34f; break;
+        case DIFFICULTY_HARD:   *r = 1.00f; *g = 0.48f; *b = 0.16f; break;
+        case DIFFICULTY_HELL:   *r = 1.00f; *g = 0.18f; *b = 0.28f; break;
+        default:                *r = 1.00f; *g = 0.84f; *b = 0.34f; break;
+    }
+}
+
 static void render_top_left_panel(const GameState *state) {
     const float px = 38.0f;
     const float py = 30.0f;
-    const float pw = 620.0f;
+    const float pw = 680.0f;
     const float ph = 224.0f;
     const float cut = 34.0f;
+    const uint32_t stage_clear_kills = game_get_difficulty_config(state->difficulty).kill_goal;
 
     /* 1. 漆黑戰旗底板 + 暗紅內襯 + 金邊角飾 */
     draw_chamfer_panel(px + 6.0f, py + 6.0f, pw, ph, cut, 0.02f, 0.01f, 0.01f, 0.55f);
@@ -2154,11 +2207,34 @@ static void render_top_left_panel(const GameState *state) {
                      0.95f, 0.76f, 0.28f, 0.90f,
                      0.55f, 0.10f, 0.08f, 0.25f);
 
-    /* 3. 目前模式印章（手動遊玩／自動展示） */
+    /* 3. 目前難度印章（點擊可切換）與模式印章（手動遊玩／自動展示） */
+    {
+        float dr, dg, db;
+        difficulty_accent_color(state->difficulty, &dr, &dg, &db);
+        float mx = engine_input_get_hud_mouse_x();
+        float my = engine_input_get_hud_mouse_y();
+        bool hover_diff = engine_input_point_in_rect(mx, my,
+            HUD_BADGE_DIFF_X, HUD_BADGE_DIFF_Y, HUD_BADGE_DIFF_W, HUD_BADGE_DIFF_H);
+        float boost = hover_diff ? 0.16f : 0.0f;
+        draw_slanted_bar(HUD_BADGE_DIFF_X, HUD_BADGE_DIFF_Y, HUD_BADGE_DIFF_W, HUD_BADGE_DIFF_H, 8.0f,
+                         0.12f + dr * 0.24f + boost, 0.05f + dg * 0.14f + boost * 0.6f, 0.05f + db * 0.14f + boost * 0.4f, 0.94f,
+                         0.06f + dr * 0.14f + boost, 0.03f + dg * 0.08f + boost * 0.4f, 0.03f + db * 0.08f + boost * 0.3f, 0.94f);
+        draw_slanted_outline(HUD_BADGE_DIFF_X, HUD_BADGE_DIFF_Y, HUD_BADGE_DIFF_W, HUD_BADGE_DIFF_H, 8.0f,
+                             hover_diff ? 2.4f : 1.6f, dr, dg, db, 0.95f);
+        HudTexId dtex = difficulty_name_tex(state->difficulty);
+        float dscale = 0.48f;
+        float dw = (float)g_hud_tex[dtex].draw_w * dscale;
+        float dh = (float)g_hud_tex[dtex].draw_h * dscale;
+        draw_hud_tex_scaled(dtex,
+                            HUD_BADGE_DIFF_X + (HUD_BADGE_DIFF_W - dw) * 0.5f + 4.0f,
+                            HUD_BADGE_DIFF_Y + (HUD_BADGE_DIFF_H - dh) * 0.5f,
+                            dscale, dr, dg, db, 1.0f);
+    }
+
     bool is_auto = (state->mode == GAME_MODE_AUTO_DEMO);
-    float badge_x = px + 432.0f;
+    float badge_x = px + 498.0f;
     float badge_y = py + 22.0f;
-    float badge_w = 140.0f;
+    float badge_w = 136.0f;
     float badge_h = 38.0f;
     float mode_glow = g_hud_anim.mode_flash;
     float auto_pulse = is_auto ? (0.5f + 0.5f * sinf(g_hud_anim.time * 4.2f)) : 0.0f;
@@ -2191,7 +2267,7 @@ static void render_top_left_panel(const GameState *state) {
 
     /* 4. 呂布生命條（黑槽 + 延遲金紅扣血殘影 + 鮮赤主血條 + 金色刻度） */
     float bar_x = px + 24.0f;
-    float bar_w = 528.0f;
+    float bar_w = 588.0f;
     float hp_label_y = py + 78.0f;
     float hp_bar_y = py + 112.0f;
     float hp_bar_h = 22.0f;
@@ -2266,8 +2342,8 @@ static void render_top_left_panel(const GameState *state) {
                             1.0f, 0.55f + 0.45f * full_pulse, 0.16f + 0.30f * full_pulse, 1.0f);
     }
 
-    /* 右下擊破數（擊破 XXX / 150） */
-    float goal_num_w = measure_number_width(HUD_STAGE_CLEAR_KILLS, 0.22f, 0.78f);
+    /* 右下擊破數（擊破 XXX / 目標） */
+    float goal_num_w = measure_number_width(stage_clear_kills, 0.22f, 0.78f);
     float kill_slash_w = (float)g_hud_tex[HUD_TEX_SLASH_SEP].draw_w * 0.72f;
     float kills_num_w = measure_number_width(state->combat.kill_count, 0.24f, 0.78f);
     float kills_lbl_w = (float)g_hud_tex[HUD_TEX_KILLS_LABEL].draw_w * 0.82f;
@@ -2279,7 +2355,7 @@ static void render_top_left_panel(const GameState *state) {
     kx += kills_num_w;
     draw_hud_tex_scaled(HUD_TEX_SLASH_SEP, kx, ult_label_y + 2.0f, 0.72f, 0.78f, 0.62f, 0.32f, 0.85f);
     kx += kill_slash_w;
-    draw_hud_number(HUD_STAGE_CLEAR_KILLS, kx, ult_label_y + 3.0f, 0.22f, 0.78f, 0.88f, 0.74f, 0.44f, 0.85f);
+    draw_hud_number(stage_clear_kills, kx, ult_label_y + 3.0f, 0.22f, 0.78f, 0.88f, 0.74f, 0.44f, 0.85f);
 
     if (ult_full) {
         /* 滿格炎爆外發光光暈 */
@@ -2485,9 +2561,128 @@ static void render_combo_panel(const GameState *state) {
                          0.90f, 0.70f, 0.24f, 0.85f * alpha);
 }
 
+static void render_difficulty_menu(const GameState *state) {
+    float pulse = 0.5f + 0.5f * sinf(g_hud_anim.time * 4.2f);
+    float mx = engine_input_get_hud_mouse_x();
+    float my = engine_input_get_hud_mouse_y();
+
+    /* 1. 半透明古戰場暮色暗幕 */
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    glColor4f(0.04f, 0.02f, 0.02f, 0.68f);
+    glVertex2f(0.0f, 0.0f);
+    glVertex2f(HUD_VIRTUAL_W, 0.0f);
+    glColor4f(0.11f, 0.03f, 0.02f, 0.82f);
+    glVertex2f(HUD_VIRTUAL_W, HUD_VIRTUAL_H);
+    glVertex2f(0.0f, HUD_VIRTUAL_H);
+    glEnd();
+
+    /* 2. 中央黑紅金軍令底板 */
+    const float card_w = 1140.0f;
+    const float card_h = 680.0f;
+    const float card_x = (HUD_VIRTUAL_W - card_w) * 0.5f;
+    const float card_y = (HUD_VIRTUAL_H - card_h) * 0.5f;
+
+    draw_chamfer_panel(card_x + 8.0f, card_y + 8.0f, card_w, card_h, 44.0f,
+                       0.02f, 0.01f, 0.01f, 0.55f);
+    draw_chamfer_panel(card_x, card_y, card_w, card_h, 44.0f,
+                       0.06f, 0.03f, 0.03f, 0.92f);
+    draw_slanted_bar(card_x + 24.0f, card_y + 16.0f, card_w - 64.0f, 6.0f, 0.0f,
+                     0.72f, 0.10f, 0.06f, 0.96f,
+                     1.0f, 0.84f, 0.28f, 0.96f);
+    draw_gold_corner_frame(card_x, card_y, card_w, card_h, 44.0f, 1.0f);
+
+    /* 3. 主標題「虎牢關・無雙呂布」與副標「選擇戰場難度」 */
+    {
+        float tscale = 1.24f;
+        float tw = (float)g_hud_tex[HUD_TEX_TITLE].draw_w * tscale;
+        draw_hud_tex_scaled(HUD_TEX_TITLE,
+                            (HUD_VIRTUAL_W - tw) * 0.5f, card_y + 30.0f,
+                            tscale, 1.0f, 0.86f, 0.34f, 1.0f);
+
+        float sw = (float)g_hud_tex[HUD_TEX_DIFF_MENU_TITLE].draw_w * 0.92f;
+        draw_hud_tex_scaled(HUD_TEX_DIFF_MENU_TITLE,
+                            (HUD_VIRTUAL_W - sw) * 0.5f, card_y + 104.0f,
+                            0.92f, 0.98f, 0.90f, 0.72f, 0.96f);
+    }
+
+    draw_slanted_bar(card_x + 90.0f, card_y + 162.0f, card_w - 180.0f, 2.0f, 0.0f,
+                     0.70f, 0.14f, 0.08f, 0.35f,
+                     1.0f, 0.80f, 0.30f, 0.92f);
+
+    /* 4. 四階難度 2x2 可點擊戰旗卡片（簡單／一般／困難／地獄） */
+    for (int tier = 0; tier < DIFFICULTY_COUNT; ++tier) {
+        DifficultyLevel lvl = (DifficultyLevel)tier;
+        float bx = hud_diff_card_x(tier);
+        float by = hud_diff_card_y(tier);
+        float bw = HUD_DIFF_CARD_W;
+        float bh = HUD_DIFF_CARD_H;
+        bool hovered = engine_input_point_in_rect(mx, my, bx, by, bw, bh);
+        bool selected = (state->difficulty == lvl);
+
+        float ar, ag, ab;
+        difficulty_accent_color(lvl, &ar, &ag, &ab);
+
+        float hi = hovered ? 0.24f : (selected ? 0.12f : 0.0f);
+        draw_slanted_bar(bx, by, bw, bh, 12.0f,
+                         0.10f + ar * (0.20f + hi),
+                         0.04f + ag * (0.12f + hi * 0.7f),
+                         0.04f + ab * (0.12f + hi * 0.5f),
+                         0.94f,
+                         0.05f + ar * (0.12f + hi * 0.8f),
+                         0.02f + ag * (0.06f + hi * 0.5f),
+                         0.02f + ab * (0.06f + hi * 0.4f),
+                         0.94f);
+        draw_slanted_outline(bx, by, bw, bh, 12.0f,
+                             hovered ? 3.4f : (selected ? 2.4f : 1.6f),
+                             ar, ag, ab, hovered ? 1.0f : (selected ? 0.95f : 0.75f));
+
+        /* 頂部難度色條 */
+        draw_slanted_bar(bx + 18.0f, by + 10.0f, bw - 36.0f, 4.0f, 4.0f,
+                         ar, ag, ab, hovered ? 0.98f : 0.78f,
+                         ar * 0.6f, ag * 0.6f, ab * 0.6f, 0.25f);
+
+        /* 難度大字標題 */
+        HudTexId name_id = difficulty_name_tex(lvl);
+        float nscale = hovered ? 1.06f : 1.0f;
+        float nw = (float)g_hud_tex[name_id].draw_w * nscale;
+        draw_hud_tex_scaled(name_id,
+                            bx + (bw - nw) * 0.5f + 6.0f,
+                            by + 20.0f,
+                            nscale, ar, ag, ab, 1.0f);
+
+        /* 難度完整數值說明（擊殺目標／士兵血量／士兵攻擊／無雙累積速度） */
+        HudTexId desc_id = difficulty_desc_tex(lvl);
+        float dscale = 0.88f;
+        float dw = (float)g_hud_tex[desc_id].draw_w * dscale;
+        if (dw > bw - 26.0f) {
+            dscale *= (bw - 26.0f) / dw;
+            dw = (float)g_hud_tex[desc_id].draw_w * dscale;
+        }
+        draw_hud_tex_scaled(desc_id,
+                            bx + (bw - dw) * 0.5f + 4.0f,
+                            by + 104.0f,
+                            dscale,
+                            hovered ? 1.0f : 0.94f,
+                            hovered ? 0.96f : 0.88f,
+                            hovered ? 0.82f : 0.72f,
+                            0.98f);
+    }
+
+    /* 5. 底部快捷鍵操作提示 */
+    {
+        float hw = (float)g_hud_tex[HUD_TEX_DIFF_MENU_HINT].draw_w * 0.95f;
+        draw_hud_tex_scaled(HUD_TEX_DIFF_MENU_HINT,
+                            (HUD_VIRTUAL_W - hw) * 0.5f,
+                            card_y + card_h - 62.0f,
+                            0.95f, 0.96f, 0.86f, 0.60f, 0.65f + 0.30f * pulse);
+    }
+}
+
 static void render_end_screen(const GameState *state) {
+    const uint32_t stage_clear_kills = game_get_difficulty_config(state->difficulty).kill_goal;
     bool defeated = (state->player.hp <= 0.0f);
-    bool victorious = (!defeated && state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS);
+    bool victorious = (!defeated && state->combat.kill_count >= stage_clear_kills);
     float a = g_hud_anim.end_overlay_alpha;
     if ((!defeated && !victorious) || a <= 0.005f) {
         return;
@@ -2575,11 +2770,13 @@ static void render_end_screen(const GameState *state) {
     draw_hud_number(g_hud_anim.max_combo, c_start_x + c_lbl_w + 14.0f, stats_y,
                     0.42f, 0.78f, 1.0f, 0.84f, 0.30f, ease);
 
-    /* 5. 可點擊按鈕：[ 重新開始 ] 與 [ 離開遊戲 ] */
+    /* 5. 可點擊按鈕：[ 重新開始 ]、[ 切換難度 ] 與 [ 離開遊戲 ] */
     float mx = engine_input_get_hud_mouse_x();
     float my = engine_input_get_hud_mouse_y();
     bool hover_restart = engine_input_point_in_rect(mx, my,
         HUD_BTN_RESTART_X, HUD_BTN_RESTART_Y, HUD_BTN_RESTART_W, HUD_BTN_RESTART_H);
+    bool hover_diff = engine_input_point_in_rect(mx, my,
+        HUD_BTN_DIFF_X, HUD_BTN_DIFF_Y, HUD_BTN_DIFF_W, HUD_BTN_DIFF_H);
     bool hover_quit = engine_input_point_in_rect(mx, my,
         HUD_BTN_QUIT_X, HUD_BTN_QUIT_Y, HUD_BTN_QUIT_W, HUD_BTN_QUIT_H);
 
@@ -2597,6 +2794,22 @@ static void render_end_screen(const GameState *state) {
             HUD_BTN_RESTART_X + (HUD_BTN_RESTART_W - bw) * 0.5f + 4.0f,
             HUD_BTN_RESTART_Y + (HUD_BTN_RESTART_H - bh) * 0.5f,
             1.0f, 1.0f, hover_restart ? 0.98f : 0.88f, hover_restart ? 0.75f : 0.45f, ease);
+    }
+
+    /* [ 切換難度 ] 按鈕（赤金戰旗） */
+    draw_slanted_bar(HUD_BTN_DIFF_X, HUD_BTN_DIFF_Y, HUD_BTN_DIFF_W, HUD_BTN_DIFF_H, 10.0f,
+                     hover_diff ? 0.52f : 0.28f, hover_diff ? 0.34f : 0.18f, hover_diff ? 0.08f : 0.05f, 0.96f * ease,
+                     hover_diff ? 0.72f : 0.44f, hover_diff ? 0.48f : 0.26f, hover_diff ? 0.12f : 0.06f, 0.96f * ease);
+    draw_slanted_outline(HUD_BTN_DIFF_X, HUD_BTN_DIFF_Y, HUD_BTN_DIFF_W, HUD_BTN_DIFF_H, 10.0f,
+                         hover_diff ? 3.2f : 2.0f,
+                         1.0f, hover_diff ? 0.92f : 0.76f, hover_diff ? 0.48f : 0.28f, ease);
+    {
+        float bw = (float)g_hud_tex[HUD_TEX_BTN_DIFF].draw_w;
+        float bh = (float)g_hud_tex[HUD_TEX_BTN_DIFF].draw_h;
+        draw_hud_tex_scaled(HUD_TEX_BTN_DIFF,
+            HUD_BTN_DIFF_X + (HUD_BTN_DIFF_W - bw) * 0.5f + 4.0f,
+            HUD_BTN_DIFF_Y + (HUD_BTN_DIFF_H - bh) * 0.5f,
+            1.0f, 1.0f, hover_diff ? 0.96f : 0.86f, hover_diff ? 0.72f : 0.48f, ease);
     }
 
     /* [ 離開遊戲 ] 按鈕（墨黑暗金） */
@@ -2734,8 +2947,9 @@ void ui_audio_update(const GameState *state, float dt) {
     g_hud_anim.mode_flash = fmaxf(0.0f, g_hud_anim.mode_flash - step * 2.8f);
 
     /* 重新開始對戰時同步歸零統計與結算畫面，並重啟戰場配樂開篇雷鼓 */
-    bool defeated = (state->player.hp <= 0.0f);
-    bool victorious = (!defeated && state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS);
+    const uint32_t stage_clear_kills = game_get_difficulty_config(state->difficulty).kill_goal;
+    bool defeated = (!state->difficulty_menu_open && state->player.hp <= 0.0f);
+    bool victorious = (!state->difficulty_menu_open && !defeated && state->combat.kill_count >= stage_clear_kills);
     if (!defeated && !victorious &&
         state->combat.kill_count == 0u && state->combat.combo_count == 0u && state->elapsed_time < 0.25f) {
         if (g_hud_anim.end_overlay_alpha > 0.05f || g_hud_anim.max_combo > 0u || g_bgm.battle_outcome != 0) {
@@ -2796,7 +3010,7 @@ void ui_audio_update(const GameState *state, float dt) {
     g_hud_anim.low_hp_pulse += (target_low - g_hud_anim.low_hp_pulse) * (1.0f - expf(-step * 6.0f));
 
     /* 破關勝利 / 力竭陣亡結算畫面淡入動畫 */
-    bool is_end = (state->player.hp <= 0.0f) || (state->combat.kill_count >= HUD_STAGE_CLEAR_KILLS);
+    bool is_end = defeated || victorious;
     if (is_end) {
         g_hud_anim.end_overlay_alpha = clampf(g_hud_anim.end_overlay_alpha + step * 2.2f, 0.0f, 1.0f);
     } else {
@@ -2847,10 +3061,14 @@ void ui_audio_render_hud(const GameState *state) {
     glPushMatrix();
     glLoadIdentity();
 
-    render_low_hp_vignette();
-    render_top_left_panel(state);
-    render_combo_panel(state);
-    render_end_screen(state);
+    if (state->difficulty_menu_open) {
+        render_difficulty_menu(state);
+    } else {
+        render_low_hp_vignette();
+        render_top_left_panel(state);
+        render_combo_panel(state);
+        render_end_screen(state);
+    }
 
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
